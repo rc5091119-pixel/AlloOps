@@ -508,6 +508,28 @@ function parseEmailList(raw) {
     .filter(function (e) { return isValidEmail(e); });
 }
 
+/**
+ * Shared timezone-aware (Asia/Kolkata) cycle classifier for Employee & Manager dashboards.
+ * Returns: 'COMPLETED' | 'EVIDENCE_PENDING' | 'OVERDUE' | 'DUE_TODAY' | 'UPCOMING'
+ */
+function classifyCycleForDashboard(cycle, todayStr) {
+  var status = String((cycle && cycle.Status) || '').trim();
+  if (status === CYCLE_STATUS.COMPLETED || status === CYCLE_STATUS.EVIDENCE_VERIFIED) {
+    return 'COMPLETED';
+  }
+  if (status === CYCLE_STATUS.EVIDENCE_SUBMITTED) {
+    return 'EVIDENCE_PENDING';
+  }
+  if (status === CYCLE_STATUS.OVERDUE || status === CYCLE_STATUS.EVIDENCE_REJECTED) {
+    return 'OVERDUE';
+  }
+  var dueDate = normalizeDateString(cycle && cycle.Due_Date);
+  if (dueDate && todayStr && dueDate > todayStr) {
+    return 'UPCOMING';
+  }
+  return 'DUE_TODAY';
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     IST_OFFSET_MS: IST_OFFSET_MS,
@@ -541,6 +563,7 @@ if (typeof module !== 'undefined') {
     appendAuditLog: appendAuditLog,
     appendNotificationLog: appendNotificationLog,
     isValidEmail: isValidEmail,
-    parseEmailList: parseEmailList
+    parseEmailList: parseEmailList,
+    classifyCycleForDashboard: classifyCycleForDashboard
   };
 }

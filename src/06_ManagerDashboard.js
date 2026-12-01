@@ -94,6 +94,7 @@ function refreshManagerDashboard(ssOverride) {
 
   var config = loadConfig(ss);
   var isDemo = String(config.DEMO_MODE).toUpperCase() === 'TRUE';
+  var todayStr = formatDateIST(getNow(config));
   var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
 
   var cycles = readSheetObjects(tcSheet).filter(function (c) {
@@ -111,6 +112,7 @@ function refreshManagerDashboard(ssOverride) {
 
   var byEmployee = {};
   var queue = [];
+  var dueToday = [];
   var upcoming = [];
 
   cycles.forEach(function (c) {
@@ -120,18 +122,23 @@ function refreshManagerDashboard(ssOverride) {
     }
     byEmployee[emp].total++;
 
-    if (c.Status === CYCLE_STATUS.PENDING) {
+    var cls = classifyCycleForDashboard(c, todayStr);
+    if (cls === 'DUE_TODAY') {
+      counts.pending++;
+      byEmployee[emp].pending++;
+      dueToday.push(c);
+    } else if (cls === 'UPCOMING') {
       counts.pending++;
       byEmployee[emp].pending++;
       upcoming.push(c);
-    } else if (c.Status === CYCLE_STATUS.OVERDUE || c.Status === CYCLE_STATUS.EVIDENCE_REJECTED) {
+    } else if (cls === 'OVERDUE') {
       counts.overdue++;
       byEmployee[emp].overdue++;
       queue.push(c);
-    } else if (c.Status === CYCLE_STATUS.COMPLETED || c.Status === CYCLE_STATUS.EVIDENCE_VERIFIED) {
+    } else if (cls === 'COMPLETED') {
       counts.completed++;
       byEmployee[emp].completed++;
-    } else if (c.Status === CYCLE_STATUS.EVIDENCE_SUBMITTED) {
+    } else if (cls === 'EVIDENCE_PENDING') {
       counts.evidenceReview++;
       queue.push(c);
     }
@@ -196,23 +203,40 @@ function refreshManagerDashboard(ssOverride) {
     sheet.getRange(queueHeaderRow + 1, 1).setValue('No overdue tasks or pending evidence reviews.');
   }
 
-  // Upcoming Deadlines
-  var upTitleRow = queueHeaderRow + 1 + Math.max(queue.length, 1) + 2;
-  sheet.getRange(upTitleRow, 1).setValue('Upcoming Deadlines');
+  // Due Today (Pending Employee Action)
+  var todayTitleRow = queueHeaderRow + 1 + Math.max(queue.length, 1) + 2;
+  sheet.getRange(todayTitleRow, 1).setValue('Due Today (Pending Employee Action)');
+  var todayHeaderRow = todayTitleRow + 1;
+  sheet.getRange(todayHeaderRow, 1, 1, 6).setValues([['Cycle_ID', 'Task_Name', 'Assigned_To', 'Due_Date', 'Due_Timestamp', 'Proof_Type']]);
+  if (dueToday.length > 0) {
+    dueToday.sort(function (a, b) { return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date)); });
+    var todayRows = dueToday.map(function (c) {
+      return [c.Cycle_ID, c.Task_Name, c.Assigned_To, normalizeDateString(c.Due_Date), c.Due_Timestamp, c.Proof_Type];
+    });
+    sheet.getRange(todayHeaderRow + 1, 1, todayRows.length, 6).setValues(todayRows);
+  } else {
+    sheet.getRange(todayHeaderRow + 1, 1).setValue('No tasks due today awaiting employee action.');
+  }
+
+  // Upcoming Deadlines (Future Dates Only: Due_Date > todayStr)
+  var upTitleRow = todayHeaderRow + 1 + Math.max(dueToday.length, 1) + 2;
+  sheet.getRange(upTitleRow, 1).setValue('Upcoming Deadlines (Future Dates Only)');
   var upHeaderRow = upTitleRow + 1;
   sheet.getRange(upHeaderRow, 1, 1, 6).setValues([['Cycle_ID', 'Task_Name', 'Assigned_To', 'Due_Date', 'Due_Timestamp', 'Proof_Type']]);
   if (upcoming.length > 0) {
-    upcoming.sort(function (a, b) { return String(a.Due_Date).localeCompare(String(b.Due_Date)); });
+    upcoming.sort(function (a, b) { return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date)); });
     var upRows = upcoming.slice(0, 20).map(function (c) {
-      return [c.Cycle_ID, c.Task_Name, c.Assigned_To, c.Due_Date, c.Due_Timestamp, c.Proof_Type];
+      return [c.Cycle_ID, c.Task_Name, c.Assigned_To, normalizeDateString(c.Due_Date), c.Due_Timestamp, c.Proof_Type];
     });
     sheet.getRange(upHeaderRow + 1, 1, upRows.length, 6).setValues(upRows);
+  } else {
+    sheet.getRange(upHeaderRow + 1, 1).setValue('No upcoming future deadlines.');
   }
 
-  formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, upTitleRow, upHeaderRow);
+  formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, todayTitleRow, todayHeaderRow, upTitleRow, upHeaderRow);
 }
 
-function formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, upTitleRow, upHeaderRow) {
+function formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, todayTitleRow, todayHeaderRow, upTitleRow, upHeaderRow) {
   try {
     sheet.getRange('A1:N1').setBackground(COLORS.HEADER_BG).setFontColor(COLORS.HEADER_FG).setFontWeight('bold').setFontSize(13);
     sheet.getRange('A3:F3').setBackground(COLORS.SUBHEADER_BG).setFontWeight('bold');
@@ -221,6 +245,8 @@ function formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, upTitleRo
     sheet.getRange('A7:F7').setBackground(COLORS.HEADER_BG).setFontColor(COLORS.HEADER_FG).setFontWeight('bold');
     sheet.getRange(queueTitleRow, 1).setFontWeight('bold').setFontSize(11);
     sheet.getRange(queueHeaderRow, 1, 1, MGR_QUEUE_HEADERS.length).setBackground(COLORS.HEADER_BG).setFontColor(COLORS.HEADER_FG).setFontWeight('bold');
+    sheet.getRange(todayTitleRow, 1).setFontWeight('bold').setFontSize(11);
+    sheet.getRange(todayHeaderRow, 1, 1, 6).setBackground(COLORS.SUBHEADER_BG).setFontWeight('bold');
     sheet.getRange(upTitleRow, 1).setFontWeight('bold').setFontSize(11);
     sheet.getRange(upHeaderRow, 1, 1, 6).setBackground(COLORS.SUBHEADER_BG).setFontWeight('bold');
   } catch (e) {}

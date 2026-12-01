@@ -27,6 +27,7 @@ function onOpen() {
     .addItem('Install Time-Driven Triggers', 'menuInstallTriggers')
     .addItem('Remove AlloOps Triggers', 'menuRemoveTriggers')
     .addItem('Sync Employee Assignments', 'menuSyncEmployeeAssignments')
+    .addItem('Sync Proof Type Changes', 'menuSyncProofTypeChanges')
     .addItem('Inspect Deadlines (Dry-Run)', 'menuInspectDeadlines')
     .addItem('Repair Eligible Pending Deadlines', 'menuRepairDeadlines')
     .addSeparator()
@@ -76,16 +77,23 @@ function handleSheetEdit(e, ssOverride) {
   var row = e.range.getRow();
   var col = e.range.getColumn();
 
-  // Task_Master reassignment sync (Assigned_To = col 3, Employee_Email = col 4)
+  // Task_Master sync: Assigned_To (col 3), Employee_Email (col 4), Proof_Type (col 8)
   if (sheet.getName() === SHEETS.TASK_MASTER) {
-    if (row >= 2 && (col === 3 || col === 4)) {
+    if (row >= 2 && (col === 3 || col === 4 || col === 8)) {
       var taskId = String(sheet.getRange(row, 1).getValue() || '').trim();
       if (!taskId) return;
       try {
-        var syncRes = withScriptLock(function () {
-          return syncEmployeeAssignmentsInternal_(getCurrentActorEmail(), ss, taskId);
-        });
-        toastSafe_(ss, 'Synced ' + syncRes.syncedCount + ' cycle(s) for ' + taskId + '.', 'AlloOps Assignment Sync');
+        if (col === 8) {
+          var proofSync = withScriptLock(function () {
+            return syncProofTypeChangesInternal_(getCurrentActorEmail(), ss, taskId);
+          });
+          toastSafe_(ss, 'Synced Proof_Type on ' + proofSync.syncedCount + ' pending cycle(s) for ' + taskId + '.', 'AlloOps Proof Type Sync');
+        } else {
+          var syncRes = withScriptLock(function () {
+            return syncEmployeeAssignmentsInternal_(getCurrentActorEmail(), ss, taskId);
+          });
+          toastSafe_(ss, 'Synced ' + syncRes.syncedCount + ' cycle(s) for ' + taskId + '.', 'AlloOps Assignment Sync');
+        }
       } catch (syncErr) {
         // Revert unauthorized or failed edit
         if (e.oldValue !== undefined) {
@@ -412,6 +420,15 @@ function menuSyncEmployeeAssignments() {
   SpreadsheetApp.getUi().alert(
     'Employee Assignment Sync Complete:\n' +
     'Updated Cycles: ' + res.syncedCount + '\n' +
+    'Preserved/Skipped Cycles: ' + res.skippedCount
+  );
+}
+
+function menuSyncProofTypeChanges() {
+  var res = syncProofTypeChanges();
+  SpreadsheetApp.getUi().alert(
+    'Proof Type Sync Complete:\n' +
+    'Updated Eligible PENDING Cycles: ' + res.syncedCount + '\n' +
     'Preserved/Skipped Cycles: ' + res.skippedCount
   );
 }

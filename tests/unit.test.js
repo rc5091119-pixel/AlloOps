@@ -86,3 +86,16 @@ test('normalizeTimeString and normalizeDateString handle Google Sheets Date-coer
   const sheetsDueDate = new Date(Date.UTC(2026, 11, 1, 0, 0, 0));
   assert.equal(ctx.normalizeDateString(sheetsDueDate), '2026-12-01');
 });
+
+test('classifyCycleForDashboard distinguishes COMPLETED, EVIDENCE_PENDING, OVERDUE, DUE_TODAY, and UPCOMING', () => {
+  const { ctx } = createGasContext();
+  const today = '2026-12-01';
+  assert.equal(ctx.classifyCycleForDashboard({ Status: 'COMPLETED', Due_Date: '2026-12-01' }, today), 'COMPLETED');
+  assert.equal(ctx.classifyCycleForDashboard({ Status: 'EVIDENCE_VERIFIED', Due_Date: '2026-12-01' }, today), 'COMPLETED');
+  assert.equal(ctx.classifyCycleForDashboard({ Status: 'EVIDENCE_SUBMITTED', Due_Date: '2026-12-01' }, today), 'EVIDENCE_PENDING');
+  assert.equal(ctx.classifyCycleForDashboard({ Status: 'OVERDUE', Due_Date: '2026-11-30' }, today), 'OVERDUE');
+  assert.equal(ctx.classifyCycleForDashboard({ Status: 'EVIDENCE_REJECTED', Due_Date: '2026-12-01' }, today), 'OVERDUE');
+  assert.equal(ctx.classifyCycleForDashboard({ Status: 'PENDING', Due_Date: '2026-12-01' }, today), 'DUE_TODAY');
+  assert.equal(ctx.classifyCycleForDashboard({ Status: 'PENDING', Due_Date: '2026-11-30' }, today), 'DUE_TODAY');
+  assert.equal(ctx.classifyCycleForDashboard({ Status: 'PENDING', Due_Date: '2026-12-08' }, today), 'UPCOMING');
+});

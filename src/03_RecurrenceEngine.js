@@ -487,6 +487,135 @@ function inspectAndRepairDeadlinesInternal_(applyChanges, actorOverride, ssOverr
   };
 }
 
+/**
+ * Safely synchronizes Proof_Type from Task_Master to eligible PENDING cycles that have
+ * no completion activity, no evidence activity, and no manager alert / escalation.
+ * Preserves COMPLETED, EVIDENCE_SUBMITTED, EVIDENCE_VERIFIED, EVIDENCE_REJECTED, OVERDUE, and alerted/escalated cycles.
+ */
+function syncProofTypeChanges(taskIdFilter) {
+  return withScriptLock(function () {
+    return syncProofTypeChangesInternal_(getCurrentActorEmail(), getSpreadsheet(), taskIdFilter);
+  });
+}
+
+function syncProofTypeChangesInternal_(actorOverride, ssOverride, taskIdFilter) {
+  var ss = getSpreadsheet(ssOverride);
+  var config = loadConfig(ss);
+  var actor = actorOverride || getCurrentActorEmail();
+
+  if (typeof assertManagerAuthorized_ === 'function') {
+    assertManagerAuthorized_(ss, taskIdFilter || 'TASK_MASTER', actor, config);
+  }
+
+  var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
+  var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+  if (!tmSheet || !tcSheet) {
+    throw new Error('Required sheets missing. Run setupSystem() first.');
+  }
+
+  var tasks = readSheetObjects(tmSheet);
+  var taskMap = {};
+  tasks.forEach(function (t) {
+    if (t.Task_ID) taskMap[String(t.Task_ID).trim()] = t;
+  });
+
+  var validProofTypes = [PROOF_TYPE.TICKET_ID, PROOF_TYPE.SELF_CONFIRMATION, PROOF_TYPE.EVIDENCE_REQUIRED];
+  var cycles = readSheetObjects(tcSheet);
+  var nowStr = formatTimestampIST(getNow(config));
+  var syncedCycleIds = [];
+  var skippedCycleIds = [];
+
+  cycles.forEach(function (cycle) {
+    var taskId = String(cycle.Task_ID || '').trim();
+    if (taskIdFilter && taskId !== String(taskIdFilter).trim()) return;
+
+    var task = taskMap[taskId];
+    if (!task) return;
+
+    var newProof = String(task.Proof_Type || '').trim().toUpperCase();
+    var oldProof = String(cycle.Proof_Type || '').trim().toUpperCase();
+    if (!newProof || newProof === oldProof) return;
+
+    if (validProofTypes.indexOf(newProof) === -1) {
+      throw new Error('Invalid Proof_Type "' + newProof + '" on ' + taskId);
+    }
+
+    var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
+    var hasCompletionActivity = !!(cycle.Completed_At || cycle.Completed_By || cycle.Ticket_ID);
+    var hasEvidenceActivity = !!(
+      cycle.Evidence_File_ID ||
+      cycle.Evidence_URL ||
+      (cycle.Evidence_Review_Status && cycle.Evidence_Review_Status !== EVIDENCE_REVIEW_STATUS.NONE)
+    );
+    var isAlertedOrEscalated =
+      String(cycle.Manager_Alert_Sent).toUpperCase() === 'TRUE' ||
+      String(cycle.Leadership_Escalated).toUpperCase() === 'TRUE';
+
+    var isEligible =
+      cycle.Status === CYCLE_STATUS.PENDING &&
+      !hasCompletionActivity &&
+      !hasEvidenceActivity &&
+      !isAlertedOrEscalated;
+
+    if (!isEligible) {
+      skippedCycleIds.push(cycle.Cycle_ID);
+      if (cycle.Status !== CYCLE_STATUS.COMPLETED && cycle.Status !== CYCLE_STATUS.EVIDENCE_VERIFIED) {
+        appendAuditLog(
+          ss,
+          actor,
+          'CYCLE_PROOF_TYPE_SKIPPED',
+          'CYCLE',
+          cycle.Cycle_ID,
+          {
+            taskId: taskId,
+            status: cycle.Status,
+            oldProofType: oldProof,
+            requestedProofType: newProof,
+            isAlertedOrEscalated: isAlertedOrEscalated
+          },
+          isDemo,
+          config
+        );
+      }
+      return;
+    }
+
+    cycle.Proof_Type = newProof;
+    if (newProof === PROOF_TYPE.EVIDENCE_REQUIRED) {
+      cycle.Verification_Code = generateVerificationCode(cycle.Cycle_ID);
+      cycle.Evidence_Review_Status = EVIDENCE_REVIEW_STATUS.NONE;
+    } else {
+      cycle.Verification_Code = '';
+      cycle.Evidence_Review_Status = '';
+    }
+    cycle.Updated_At = nowStr;
+    writeSheetRowByIndex(tcSheet, HEADERS.TASK_CYCLES, cycle._rowIndex, cycle);
+    syncedCycleIds.push(cycle.Cycle_ID);
+
+    appendAuditLog(
+      ss,
+      actor,
+      'CYCLE_PROOF_TYPE_SYNCED',
+      'CYCLE',
+      cycle.Cycle_ID,
+      { taskId: taskId, oldProofType: oldProof, newProofType: newProof },
+      isDemo,
+      config
+    );
+  });
+
+  if (typeof refreshEmployeeDashboard === 'function') refreshEmployeeDashboard(ss);
+  if (typeof refreshManagerDashboard === 'function') refreshManagerDashboard(ss);
+
+  return {
+    ok: true,
+    syncedCount: syncedCycleIds.length,
+    skippedCount: skippedCycleIds.length,
+    syncedCycleIds: syncedCycleIds,
+    skippedCycleIds: skippedCycleIds
+  };
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     calculateNextDueDate: calculateNextDueDate,
@@ -498,6 +627,8 @@ if (typeof module !== 'undefined') {
     ensureNextCycleForTask_: ensureNextCycleForTask_,
     syncEmployeeAssignments: syncEmployeeAssignments,
     syncEmployeeAssignmentsInternal_: syncEmployeeAssignmentsInternal_,
+    syncProofTypeChanges: syncProofTypeChanges,
+    syncProofTypeChangesInternal_: syncProofTypeChangesInternal_,
     inspectAndRepairDeadlines: inspectAndRepairDeadlines,
     inspectAndRepairDeadlinesInternal_: inspectAndRepairDeadlinesInternal_
   };

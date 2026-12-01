@@ -589,3 +589,105 @@ test('Regression: Batched live test runner isolates runs, preserves live/manual 
   assert.ok(!ctx.readSheetObjects(tcSheet).some((c) => c.Cycle_ID === 'LTEST-CRASHED-TASK-001'));
   assert.ok(ctx.readSheetObjects(tcSheet).some((c) => c.Cycle_ID === 'DEMO-MANUAL-KEEP'));
 });
+
+test('Regression: Task_Master Proof_Type sync updates eligible PENDING cycles, preserves historical/submitted/overdue cycles, and updates dashboard & sidebar', () => {
+  const env = setupLiveWithTime('2026-12-01T10:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser } = env;
+  ctx.setDailyCompletionMethod('EVIDENCE_REQUIRED', ss);
+  ctx.generateCyclesForAllTasks();
+
+  const tcSheet = ss.getSheetByName('Task_Cycles');
+  const tmSheet = ss.getSheetByName('Task_Master');
+  const task1 = ctx.readSheetObjects(tmSheet).find((t) => t.Task_ID === 'TASK-001');
+
+  // Seed non-eligible cycles for TASK-001 that must NOT be altered
+  const cOverdue = ctx.buildCycleObject(task1, '2026-11-28', ctx.loadConfig(ss), true);
+  cOverdue.Cycle_ID = 'DEMO-TASK-001-OVERDUE';
+  cOverdue.Status = 'OVERDUE';
+  ctx.appendSheetObject(tcSheet, ctx.HEADERS.TASK_CYCLES, cOverdue);
+
+  const cSubmitted = ctx.buildCycleObject(task1, '2026-11-29', ctx.loadConfig(ss), true);
+  cSubmitted.Cycle_ID = 'DEMO-TASK-001-SUBMITTED';
+  cSubmitted.Status = 'EVIDENCE_SUBMITTED';
+  ctx.appendSheetObject(tcSheet, ctx.HEADERS.TASK_CYCLES, cSubmitted);
+
+  // Unauthorized employee edit on Task_Master col 8 (Proof_Type) is reverted
+  setActiveUser('employee.a@example.com');
+  const proofCell = tmSheet.getRange(task1._rowIndex, 8);
+  proofCell.setValue('SELF_CONFIRMATION');
+  ctx.handleSheetEdit({ range: proofCell, oldValue: 'EVIDENCE_REQUIRED' }, ss);
+  assert.equal(proofCell.getValue(), 'EVIDENCE_REQUIRED');
+
+  // Authorized manager changes TASK-001 Proof_Type to SELF_CONFIRMATION via inline edit
+  setActiveUser('manager@allo.test');
+  proofCell.setValue('SELF_CONFIRMATION');
+  ctx.handleSheetEdit({ range: proofCell, oldValue: 'EVIDENCE_REQUIRED' }, ss);
+
+  const allAfter = ctx.readSheetObjects(tcSheet);
+  const pendingAfter = allAfter.find((c) => c.Task_ID === 'TASK-001' && c.Status === 'PENDING' && c.Is_Demo === 'TRUE');
+  assert.equal(pendingAfter.Proof_Type, 'SELF_CONFIRMATION');
+  assert.equal(pendingAfter.Verification_Code, '');
+  assert.equal(pendingAfter.Evidence_Review_Status, '');
+
+  // Historical / non-eligible cycles preserved
+  assert.equal(allAfter.find((c) => c.Cycle_ID === 'DEMO-TASK-001-OVERDUE').Proof_Type, 'EVIDENCE_REQUIRED');
+  assert.equal(allAfter.find((c) => c.Cycle_ID === 'DEMO-TASK-001-SUBMITTED').Proof_Type, 'EVIDENCE_REQUIRED');
+
+  // Audit_Log recorded sync & skip
+  const audits = ctx.readSheetObjects(ss.getSheetByName('Audit_Log'));
+  assert.ok(audits.some((a) => a.Action === 'CYCLE_PROOF_TYPE_SYNCED' && a.Target_ID === pendingAfter.Cycle_ID));
+  assert.ok(audits.some((a) => a.Action === 'CYCLE_PROOF_TYPE_SKIPPED' && a.Target_ID === 'DEMO-TASK-001-OVERDUE'));
+
+  // Sidebar reflects updated Proof_Type and employee can complete via SELF_CONFIRMATION
+  const empSidebar = ctx.getEmployeeSidebarData('Employee A');
+  const sidebarDaily = empSidebar.cycles.find((c) => c.cycleId === pendingAfter.Cycle_ID);
+  assert.equal(sidebarDaily.proofType, 'SELF_CONFIRMATION');
+
+  setActiveUser('employee.a@example.com');
+  const comp = ctx.submitDailySelfConfirmation(pendingAfter.Cycle_ID);
+  assert.equal(comp.status, 'COMPLETED');
+});
+
+test('Regression: Employee_Dashboard and Manager_Dashboard classify Due Today vs Upcoming consistently', () => {
+  const env = setupLiveWithTime('2026-12-01T10:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss } = env;
+  ctx.generateCyclesForAllTasks();
+
+  // Complete TASK-002 for 2026-12-01 so next cycle 2026-12-08 (Upcoming) is created
+  const tcSheet = ss.getSheetByName('Task_Cycles');
+  const c2Today = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-002' && c.Is_Demo === 'TRUE');
+  ctx.withScriptLock(() => ctx.submitTicketCompletionInternal_(c2Today.Cycle_ID, 'TKT-DASH-1', 'employee.b@example.com', ss));
+
+  ctx.refreshEmployeeDashboard(ss);
+  ctx.refreshManagerDashboard(ss);
+
+  // Inspect Manager_Dashboard rows for Due Today vs Upcoming Deadlines
+  const mgrSheet = ss.getSheetByName('Manager_Dashboard');
+  const mgrValues = mgrSheet.getDataRange().getValues();
+  let dueTodayIdx = -1;
+  let upcomingIdx = -1;
+  for (let r = 0; r < mgrValues.length; r++) {
+    const first = String(mgrValues[r][0] || '');
+    if (first.indexOf('Due Today (Pending Employee Action)') === 0) dueTodayIdx = r;
+    if (first.indexOf('Upcoming Deadlines (Future Dates Only)') === 0) upcomingIdx = r;
+  }
+  assert.ok(dueTodayIdx > 0);
+  assert.ok(upcomingIdx > dueTodayIdx);
+
+  const dueTodayIds = [];
+  for (let r = dueTodayIdx + 2; r < upcomingIdx; r++) {
+    const cid = String(mgrValues[r][0] || '');
+    if (cid && cid.indexOf('DEMO-') === 0) dueTodayIds.push(cid);
+  }
+  const upcomingIds = [];
+  for (let r = upcomingIdx + 2; r < mgrValues.length; r++) {
+    const cid = String(mgrValues[r][0] || '');
+    if (cid && cid.indexOf('DEMO-') === 0) upcomingIds.push(cid);
+  }
+
+  // 2026-12-01 daily task is in Due Today on Manager_Dashboard, NOT in Upcoming Deadlines
+  assert.ok(dueTodayIds.some((id) => id.includes('TASK-001-2026-12-01')));
+  assert.ok(!upcomingIds.some((id) => id.includes('2026-12-01')));
+  // Future 2026-12-08 cycle is in Upcoming Deadlines
+  assert.ok(upcomingIds.some((id) => id.includes('TASK-002-2026-12-08')));
+});

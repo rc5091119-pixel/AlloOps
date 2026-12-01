@@ -74,21 +74,21 @@ function refreshEmployeeDashboard(ssOverride) {
   var todayStr = formatDateIST(getNow(config));
 
   var actionable = filteredCycles.filter(function (c) {
-    if (!isCycleOpenForEmployee(c.Status)) return false;
-    if (c.Status === CYCLE_STATUS.OVERDUE || c.Status === CYCLE_STATUS.EVIDENCE_REJECTED) return true;
-    return normalizeDateString(c.Due_Date) <= todayStr;
+    var cls = classifyCycleForDashboard(c, todayStr);
+    return cls === 'OVERDUE' || cls === 'DUE_TODAY';
   }).sort(function (a, b) {
     return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date));
   });
 
   var upcoming = filteredCycles.filter(function (c) {
-    return c.Status === CYCLE_STATUS.PENDING && normalizeDateString(c.Due_Date) > todayStr;
+    return classifyCycleForDashboard(c, todayStr) === 'UPCOMING';
   }).sort(function (a, b) {
     return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date));
   });
 
   var history = filteredCycles.filter(function (c) {
-    return !isCycleOpenForEmployee(c.Status);
+    var cls = classifyCycleForDashboard(c, todayStr);
+    return cls === 'COMPLETED' || cls === 'EVIDENCE_PENDING';
   }).sort(function (a, b) {
     return String(b.Updated_At || b.Due_Date).localeCompare(String(a.Updated_At || a.Due_Date));
   }).slice(0, 20);
@@ -291,9 +291,8 @@ function getEmployeeSidebarData(employeeFilter) {
   var cycles = readSheetObjects(tcSheet).filter(function (c) {
     var demoMatch = (String(c.Is_Demo).toUpperCase() === 'TRUE') === isDemo;
     if (!demoMatch) return false;
-    if (!isCycleOpenForEmployee(c.Status)) return false;
-    // Actionable only: overdue, rejected, or due today/earlier
-    if (c.Status === CYCLE_STATUS.PENDING && normalizeDateString(c.Due_Date) > todayStr) return false;
+    var cls = classifyCycleForDashboard(c, todayStr);
+    if (cls !== 'OVERDUE' && cls !== 'DUE_TODAY') return false;
     if (employeeFilter && employeeFilter !== 'ALL') {
       return String(c.Assigned_To).trim() === String(employeeFilter).trim();
     }
