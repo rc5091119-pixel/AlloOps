@@ -691,3 +691,120 @@ test('Regression: Employee_Dashboard and Manager_Dashboard classify Due Today vs
   // Future 2026-12-08 cycle is in Upcoming Deadlines
   assert.ok(upcomingIds.some((id) => id.includes('TASK-002-2026-12-08')));
 });
+
+test('Regression: REQUIRE_EVIDENCE_ON_OVERDUE policy (TRUE/FALSE), checkbox removal, stale reject, no-downgrade, and full evidence lifecycle', () => {
+  const env = setupLiveWithTime('2026-12-01T12:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser } = env;
+  assert.equal(ctx.loadConfig(ss).REQUIRE_EVIDENCE_ON_OVERDUE, 'TRUE');
+
+  // 1. TRUE: pending SELF_CONFIRMATION retains its checkbox
+  ctx.generateCyclesForAllTasks();
+  ctx.refreshEmployeeDashboard(ss);
+  const empSheet = ss.getSheetByName('Employee_Dashboard');
+  const tcSheet = ss.getSheetByName('Task_Cycles');
+  const dailyCycle = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-001' && c.Is_Demo === 'TRUE');
+  assert.equal(dailyCycle.Proof_Type, 'SELF_CONFIRMATION');
+  assert.equal(dailyCycle.Original_Proof_Type, 'SELF_CONFIRMATION');
+
+  const findEmpRow = (cid) => {
+    for (let r = 6; r <= empSheet.getLastRow(); r++) {
+      if (String(empSheet.getRange(r, 1).getValue()) === cid) return r;
+    }
+    return -1;
+  };
+  let rowDaily = findEmpRow(dailyCycle.Cycle_ID);
+  assert.equal(empSheet.getRange(rowDaily, 9).hasCheckbox(), true);
+
+  // 3. TRUE: stale checkbox completion AFTER 17:00 deadline (even before SLA monitor runs) is rejected by backend
+  ctx.setConfigValue(ss, 'DEMO_SIMULATED_NOW', '2026-12-01T17:05:00+05:30');
+  setActiveUser('employee.a@example.com');
+  assert.throws(() => ctx.submitDailySelfConfirmation(dailyCycle.Cycle_ID), /requires screenshot evidence/);
+
+  // 2 & 7. Overdue SELF_CONFIRMATION upgraded to EVIDENCE_REQUIRED with deterministic code, Original_Proof_Type preserved, checkbox removed, dashboards & sidebars consistent
+  const upgraded = ctx.readSheetObjects(tcSheet).find((c) => c.Cycle_ID === dailyCycle.Cycle_ID);
+  assert.equal(upgraded.Original_Proof_Type, 'SELF_CONFIRMATION');
+  assert.equal(upgraded.Proof_Type, 'EVIDENCE_REQUIRED');
+  assert.match(upgraded.Verification_Code, /^AO-[A-Z0-9]{6}$/);
+  rowDaily = findEmpRow(dailyCycle.Cycle_ID);
+  assert.equal(empSheet.getRange(rowDaily, 9).hasCheckbox(), false);
+  assert.match(String(empSheet.getRange(rowDaily, 7).getValue()), /EVIDENCE_REQUIRED \(Code: AO-/);
+  const empSidebar = ctx.getEmployeeSidebarData('Employee A').cycles.find((c) => c.cycleId === dailyCycle.Cycle_ID);
+  assert.equal(empSidebar.proofType, 'EVIDENCE_REQUIRED');
+  assert.equal(empSidebar.verificationCode, upgraded.Verification_Code);
+
+  // 6. Repeated SLA runs do not create duplicate codes or duplicate upgrade events; TICKET_ID tasks unchanged
+  ctx.runSLAMonitor(ss);
+  ctx.runSLAMonitor(ss);
+  const upgradedAfterSla = ctx.readSheetObjects(tcSheet).find((c) => c.Cycle_ID === dailyCycle.Cycle_ID);
+  assert.equal(upgradedAfterSla.Verification_Code, upgraded.Verification_Code);
+  const upgradeAudits = ctx.readSheetObjects(ss.getSheetByName('Audit_Log')).filter(
+    (a) => a.Action === 'OVERDUE_EVIDENCE_REQUIRED_UPGRADE' && a.Target_ID === dailyCycle.Cycle_ID
+  );
+  assert.equal(upgradeAudits.length, 1);
+  const ticketCycle = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-002' && c.Is_Demo === 'TRUE');
+  assert.equal(ticketCycle.Proof_Type, 'TICKET_ID');
+
+  // 8. Switching TRUE -> FALSE does NOT silently downgrade already-upgraded cycle (nor allow unauthorized edit)
+  const cfgSheet = ss.getSheetByName('Configuration');
+  let policyRow = -1;
+  for (let r = 2; r <= cfgSheet.getLastRow(); r++) {
+    if (String(cfgSheet.getRange(r, 1).getValue()) === 'REQUIRE_EVIDENCE_ON_OVERDUE') {
+      policyRow = r;
+      break;
+    }
+  }
+  assert.ok(policyRow >= 2);
+  // Unauthorized employee edit reverts
+  cfgSheet.getRange(policyRow, 2).setValue('FALSE');
+  ctx.handleSheetEdit({ range: cfgSheet.getRange(policyRow, 2), oldValue: 'TRUE' }, ss);
+  assert.equal(cfgSheet.getRange(policyRow, 2).getValue(), 'TRUE');
+  // Authorized manager switches to FALSE
+  setActiveUser('manager@allo.test');
+  cfgSheet.getRange(policyRow, 2).setValue('FALSE');
+  ctx.handleSheetEdit({ range: cfgSheet.getRange(policyRow, 2), oldValue: 'TRUE' }, ss);
+  assert.equal(ctx.loadConfig(ss).REQUIRE_EVIDENCE_ON_OVERDUE, 'FALSE');
+  // Already-upgraded cycle still rejects self-confirmation!
+  setActiveUser('employee.a@example.com');
+  assert.throws(() => ctx.submitDailySelfConfirmation(dailyCycle.Cycle_ID), /requires screenshot evidence/);
+
+  // 10. Evidence submission, manager rejection, resubmission, and approval work for upgraded overdue cycle
+  const ev1 = ctx.submitEvidenceCompletion({
+    cycleId: dailyCycle.Cycle_ID,
+    fileName: 'overdue_v1.png',
+    mimeType: 'image/png',
+    base64Data: Buffer.from('img1').toString('base64')
+  });
+  assert.equal(ev1.status, 'EVIDENCE_SUBMITTED'); // Not marked COMPLETED on upload!
+
+  setActiveUser('manager@allo.test');
+  const rej = ctx.reviewEvidence(dailyCycle.Cycle_ID, 'REJECT', 'Missing code in screenshot');
+  assert.equal(rej.status, 'EVIDENCE_REJECTED');
+
+  setActiveUser('employee.a@example.com');
+  const ev2 = ctx.submitEvidenceCompletion({
+    cycleId: dailyCycle.Cycle_ID,
+    fileName: 'overdue_v2.png',
+    mimeType: 'image/png',
+    base64Data: Buffer.from('img2').toString('base64')
+  });
+  assert.equal(ev2.status, 'EVIDENCE_SUBMITTED');
+
+  setActiveUser('manager@allo.test');
+  const app = ctx.reviewEvidence(dailyCycle.Cycle_ID, 'APPROVE', 'Verified code');
+  assert.equal(app.status, 'EVIDENCE_VERIFIED');
+
+  // 4 & 9. With REQUIRE_EVIDENCE_ON_OVERDUE=FALSE, a fresh overdue SELF_CONFIRMATION cycle (not upgraded) CAN be completed via checkbox, while completed cycle stays unchanged
+  ctx.setConfigValue(ss, 'DEMO_SIMULATED_NOW', '2026-12-02T17:15:00+05:30');
+  ctx.generateCyclesForAllTasks();
+  const nextDaily = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-001' && c.Due_Date === '2026-12-02' && c.Is_Demo === 'TRUE');
+  ctx.runSLAMonitor(ss);
+  const nextDailyAfterSla = ctx.readSheetObjects(tcSheet).find((c) => c.Cycle_ID === nextDaily.Cycle_ID);
+  assert.equal(nextDailyAfterSla.Status, 'OVERDUE');
+  assert.equal(nextDailyAfterSla.Proof_Type, 'SELF_CONFIRMATION');
+
+  setActiveUser('employee.a@example.com');
+  const falseRes = ctx.submitDailySelfConfirmation(nextDaily.Cycle_ID);
+  assert.equal(falseRes.status, 'COMPLETED');
+  // Previously verified cycle remains EVIDENCE_VERIFIED
+  assert.equal(ctx.readSheetObjects(tcSheet).find((c) => c.Cycle_ID === dailyCycle.Cycle_ID).Status, 'EVIDENCE_VERIFIED');
+});

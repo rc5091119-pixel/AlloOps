@@ -77,6 +77,44 @@ function handleSheetEdit(e, ssOverride) {
   var row = e.range.getRow();
   var col = e.range.getColumn();
 
+  // Configuration sheet protection & policy audit (Config_Value = col 2)
+  if (sheet.getName() === SHEETS.CONFIGURATION) {
+    if (row >= 2) {
+      var cfgKey = String(sheet.getRange(row, 1).getValue() || '').trim();
+      var cfgSnapshot = loadConfig(ss);
+      try {
+        assertManagerAuthorized_(ss, 'CONFIGURATION:' + cfgKey, getCurrentActorEmail(), cfgSnapshot);
+        if (cfgKey === 'REQUIRE_EVIDENCE_ON_OVERDUE' && col === 2) {
+          var rawPolicy = String(e.range.getValue() || '').trim().toUpperCase();
+          if (rawPolicy !== 'TRUE' && rawPolicy !== 'FALSE') {
+            throw new Error('REQUIRE_EVIDENCE_ON_OVERDUE must be TRUE or FALSE.');
+          }
+          e.range.setValue(rawPolicy);
+          appendAuditLog(
+            ss,
+            getCurrentActorEmail(),
+            'CONFIG_POLICY_CHANGED',
+            'CONFIGURATION',
+            cfgKey,
+            { oldValue: e.oldValue !== undefined ? String(e.oldValue) : '', newValue: rawPolicy },
+            String(cfgSnapshot.DEMO_MODE).toUpperCase() === 'TRUE',
+            cfgSnapshot
+          );
+          refreshEmployeeDashboard(ss);
+          refreshManagerDashboard(ss);
+        }
+      } catch (cfgErr) {
+        if (e.oldValue !== undefined) {
+          e.range.setValue(e.oldValue);
+        } else {
+          e.range.setValue('');
+        }
+        toastSafe_(ss, cfgErr.message || String(cfgErr), 'AlloOps Configuration Reverted');
+      }
+    }
+    return;
+  }
+
   // Task_Master sync: Assigned_To (col 3), Employee_Email (col 4), Proof_Type (col 8)
   if (sheet.getName() === SHEETS.TASK_MASTER) {
     if (row >= 2 && (col === 3 || col === 4 || col === 8)) {

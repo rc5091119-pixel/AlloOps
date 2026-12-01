@@ -63,7 +63,8 @@ var HEADERS = {
     'Escalation_Reason',
     'Is_Demo',
     'Created_At',
-    'Updated_At'
+    'Updated_At',
+    'Original_Proof_Type'
   ],
   NOTIFICATION_LOG: [
     'Log_ID',
@@ -176,6 +177,7 @@ var DEFAULT_CONFIG = [
   ['MANAGER_EMAIL', 'manager@example.com', 'Manager email address for overdue task alerts'],
   ['LEADERSHIP_EMAILS', 'leadership@example.com', 'Comma-separated leadership emails for escalations'],
   ['DAILY_COMPLETION_METHOD', 'SELF_CONFIRMATION', 'Default daily task proof mode: SELF_CONFIRMATION or EVIDENCE_REQUIRED'],
+  ['REQUIRE_EVIDENCE_ON_OVERDUE', 'TRUE', 'If TRUE, overdue SELF_CONFIRMATION tasks automatically require screenshot evidence + verification code'],
   ['EVIDENCE_FOLDER_ID', '', 'Google Drive folder ID for uploaded screenshot evidence (auto-created if blank)'],
   ['DRY_RUN_MODE', 'TRUE', 'TRUE logs emails without sending via MailApp; set FALSE after configuring real test emails'],
   ['DEMO_MODE', 'FALSE', 'TRUE enables simulated dates and accelerated SLA windows for demonstration'],

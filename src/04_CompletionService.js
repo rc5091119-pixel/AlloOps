@@ -166,13 +166,33 @@ function submitDailySelfConfirmationInternal_(cycleId, actorOverride, ssOverride
   var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
   assertEmployeeAuthorized_(ss, cycle, actor, config);
 
-  if (cycle.Proof_Type !== PROOF_TYPE.SELF_CONFIRMATION) {
-    throw new Error('Cycle ' + cycleId + ' requires ' + cycle.Proof_Type + ', not self-confirmation.');
-  }
-
   if (!isCycleOpenForEmployee(cycle.Status)) {
     appendAuditLog(ss, actor, 'DUPLICATE_COMPLETION_BLOCKED', 'CYCLE', cycleId, { status: cycle.Status }, isDemo, config);
     throw new Error('Cycle ' + cycleId + ' is already ' + cycle.Status + '. Duplicate completion is blocked.');
+  }
+
+  var now = getNow(config);
+  var policy = resolveEffectiveProofRequirement(cycle, config, now);
+  if (policy.effectiveProofType !== PROOF_TYPE.SELF_CONFIRMATION) {
+    if (policy.needsPersistUpgrade && typeof upgradeCycleToOverdueEvidenceIfNeeded_ === 'function') {
+      upgradeCycleToOverdueEvidenceIfNeeded_(ss, tcSheet, cycle, config, 'SYSTEM_POLICY', now, false);
+      if (typeof refreshEmployeeDashboard === 'function') refreshEmployeeDashboard(ss);
+      if (typeof refreshManagerDashboard === 'function') refreshManagerDashboard(ss);
+    }
+    var reqCode = cycle.Verification_Code || generateVerificationCode(cycle.Cycle_ID);
+    appendAuditLog(
+      ss,
+      actor,
+      'OVERDUE_SELF_CONFIRMATION_REJECTED',
+      'CYCLE',
+      cycleId,
+      { effectiveProofType: policy.effectiveProofType, verificationCode: reqCode },
+      isDemo,
+      config
+    );
+    throw new Error(
+      'Overdue task requires screenshot evidence (' + policy.effectiveProofType + ') with verification code ' + reqCode + '; self-confirmation is disabled.'
+    );
   }
 
   var nowStr = formatTimestampIST(getNow(config));
@@ -223,13 +243,18 @@ function submitEvidenceCompletionInternal_(payload, actorOverride, ssOverride) {
   var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
   assertEmployeeAuthorized_(ss, cycle, actor, config);
 
-  if (cycle.Proof_Type !== PROOF_TYPE.EVIDENCE_REQUIRED) {
-    throw new Error('Cycle ' + cycleId + ' does not use evidence upload (Proof_Type: ' + cycle.Proof_Type + ').');
-  }
-
   if (!isCycleOpenForEmployee(cycle.Status)) {
     appendAuditLog(ss, actor, 'DUPLICATE_COMPLETION_BLOCKED', 'CYCLE', cycleId, { status: cycle.Status }, isDemo, config);
     throw new Error('Cycle ' + cycleId + ' is already ' + cycle.Status + '. Duplicate submission is blocked.');
+  }
+
+  var nowEv = getNow(config);
+  var policyEv = resolveEffectiveProofRequirement(cycle, config, nowEv);
+  if (policyEv.effectiveProofType !== PROOF_TYPE.EVIDENCE_REQUIRED) {
+    throw new Error('Cycle ' + cycleId + ' does not use evidence upload (Proof_Type: ' + policyEv.effectiveProofType + ').');
+  }
+  if (policyEv.needsPersistUpgrade && typeof upgradeCycleToOverdueEvidenceIfNeeded_ === 'function') {
+    upgradeCycleToOverdueEvidenceIfNeeded_(ss, tcSheet, cycle, config, 'SYSTEM_POLICY', nowEv, true);
   }
 
   var allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/pdf'];

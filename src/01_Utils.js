@@ -530,6 +530,75 @@ function classifyCycleForDashboard(cycle, todayStr) {
   return 'DUE_TODAY';
 }
 
+/**
+ * Centralized Overdue Evidence Verification Policy resolver.
+ * Determines effective proof requirement and whether an overdue SELF_CONFIRMATION
+ * cycle must be upgraded to EVIDENCE_REQUIRED.
+ */
+function resolveEffectiveProofRequirement(cycle, config, nowDate) {
+  var storedProof = String((cycle && cycle.Proof_Type) || '').trim().toUpperCase();
+  var originalProof = String((cycle && (cycle.Original_Proof_Type || cycle.Proof_Type)) || '').trim().toUpperCase();
+  var requireOnOverdue = String(
+    (config && config.REQUIRE_EVIDENCE_ON_OVERDUE !== undefined && config.REQUIRE_EVIDENCE_ON_OVERDUE !== '')
+      ? config.REQUIRE_EVIDENCE_ON_OVERDUE
+      : 'TRUE'
+  ).toUpperCase() === 'TRUE';
+
+  if (storedProof === PROOF_TYPE.TICKET_ID) {
+    return {
+      originalProofType: originalProof || PROOF_TYPE.TICKET_ID,
+      effectiveProofType: PROOF_TYPE.TICKET_ID,
+      isOverdueEvidenceUpgrade: false,
+      needsPersistUpgrade: false
+    };
+  }
+
+  if (storedProof === PROOF_TYPE.EVIDENCE_REQUIRED) {
+    return {
+      originalProofType: originalProof || PROOF_TYPE.EVIDENCE_REQUIRED,
+      effectiveProofType: PROOF_TYPE.EVIDENCE_REQUIRED,
+      isOverdueEvidenceUpgrade: originalProof === PROOF_TYPE.SELF_CONFIRMATION,
+      needsPersistUpgrade: false
+    };
+  }
+
+  // storedProof === SELF_CONFIRMATION
+  var status = String((cycle && cycle.Status) || '').trim();
+  if (
+    status === CYCLE_STATUS.COMPLETED ||
+    status === CYCLE_STATUS.EVIDENCE_VERIFIED ||
+    status === CYCLE_STATUS.EVIDENCE_SUBMITTED
+  ) {
+    return {
+      originalProofType: originalProof || PROOF_TYPE.SELF_CONFIRMATION,
+      effectiveProofType: PROOF_TYPE.SELF_CONFIRMATION,
+      isOverdueEvidenceUpgrade: false,
+      needsPersistUpgrade: false
+    };
+  }
+
+  var now = nowDate instanceof Date ? nowDate : getNow(config);
+  var isMarkedOverdue = (status === CYCLE_STATUS.OVERDUE || status === CYCLE_STATUS.EVIDENCE_REJECTED);
+  var dueDt = (cycle && cycle.Due_Timestamp) ? new Date(cycle.Due_Timestamp) : null;
+  var isPastDeadline = !!(dueDt && !isNaN(dueDt.getTime()) && now.getTime() > dueDt.getTime());
+
+  if (requireOnOverdue && (isMarkedOverdue || isPastDeadline)) {
+    return {
+      originalProofType: originalProof || PROOF_TYPE.SELF_CONFIRMATION,
+      effectiveProofType: PROOF_TYPE.EVIDENCE_REQUIRED,
+      isOverdueEvidenceUpgrade: true,
+      needsPersistUpgrade: true
+    };
+  }
+
+  return {
+    originalProofType: originalProof || PROOF_TYPE.SELF_CONFIRMATION,
+    effectiveProofType: PROOF_TYPE.SELF_CONFIRMATION,
+    isOverdueEvidenceUpgrade: false,
+    needsPersistUpgrade: false
+  };
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     IST_OFFSET_MS: IST_OFFSET_MS,
@@ -564,6 +633,7 @@ if (typeof module !== 'undefined') {
     appendNotificationLog: appendNotificationLog,
     isValidEmail: isValidEmail,
     parseEmailList: parseEmailList,
-    classifyCycleForDashboard: classifyCycleForDashboard
+    classifyCycleForDashboard: classifyCycleForDashboard,
+    resolveEffectiveProofRequirement: resolveEffectiveProofRequirement
   };
 }

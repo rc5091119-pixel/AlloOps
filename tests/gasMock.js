@@ -48,9 +48,28 @@ class MockRange {
     }
     return this;
   }
-  clearDataValidations() { return this; }
+  clearDataValidations() {
+    if (!this.sheet._checkboxes) this.sheet._checkboxes = {};
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        delete this.sheet._checkboxes[(this.row + r) + ':' + (this.col + c)];
+      }
+    }
+    return this;
+  }
   setDataValidation() { return this; }
-  insertCheckboxes() { return this; }
+  insertCheckboxes() {
+    if (!this.sheet._checkboxes) this.sheet._checkboxes = {};
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        this.sheet._checkboxes[(this.row + r) + ':' + (this.col + c)] = true;
+      }
+    }
+    return this;
+  }
+  hasCheckbox() {
+    return !!(this.sheet._checkboxes && this.sheet._checkboxes[this.row + ':' + this.col]);
+  }
   setBackground() { return this; }
   setFontColor() { return this; }
   setFontWeight() { return this; }
@@ -216,7 +235,12 @@ function createGasContext(options = {}) {
     Object,
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ss,
-      newDataValidation: null
+      newDataValidation: () => ({
+        requireValueInList: () => ({
+          setAllowInvalid: () => ({ build: () => ({}) })
+        })
+      }),
+      newConditionalFormatRule: null
     },
     DriveApp: {
       Access: { PRIVATE: 'PRIVATE' },

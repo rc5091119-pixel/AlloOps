@@ -302,7 +302,7 @@ function runSLAMonitorInternal_(ss) {
       }
     }
 
-    // B. Missed deadline -> OVERDUE + Manager Alert
+    // B. Missed deadline -> OVERDUE + Overdue Evidence Policy + Manager Alert
     if (nowMs > dueMs) {
       if (cycle.Status === CYCLE_STATUS.PENDING) {
         cycle.Status = CYCLE_STATUS.OVERDUE;
@@ -310,6 +310,12 @@ function runSLAMonitorInternal_(ss) {
         dirty = true;
         summary.markedOverdue++;
         appendAuditLog(ss, 'SYSTEM_SLA', 'MARKED_OVERDUE', 'CYCLE', cycle.Cycle_ID, { dueTimestamp: cycle.Due_Timestamp }, isDemo, config);
+      }
+
+      if (typeof upgradeCycleToOverdueEvidenceIfNeeded_ === 'function') {
+        if (upgradeCycleToOverdueEvidenceIfNeeded_(ss, tcSheet, cycle, config, 'SYSTEM_SLA', now, true)) {
+          dirty = true;
+        }
       }
 
       var realAlertSent = String(cycle.Manager_Alert_Sent).toUpperCase() === 'TRUE' ||

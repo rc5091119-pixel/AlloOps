@@ -98,7 +98,8 @@ function buildCycleObject(task, dueDateStr, config, isDemo) {
     Escalation_Reason: '',
     Is_Demo: isDemo ? 'TRUE' : 'FALSE',
     Created_At: nowStr,
-    Updated_At: nowStr
+    Updated_At: nowStr,
+    Original_Proof_Type: proofType
   };
 }
 
@@ -581,6 +582,7 @@ function syncProofTypeChangesInternal_(actorOverride, ssOverride, taskIdFilter) 
     }
 
     cycle.Proof_Type = newProof;
+    cycle.Original_Proof_Type = newProof;
     if (newProof === PROOF_TYPE.EVIDENCE_REQUIRED) {
       cycle.Verification_Code = generateVerificationCode(cycle.Cycle_ID);
       cycle.Evidence_Review_Status = EVIDENCE_REVIEW_STATUS.NONE;
@@ -616,6 +618,53 @@ function syncProofTypeChangesInternal_(actorOverride, ssOverride, taskIdFilter) 
   };
 }
 
+/**
+ * Upgrades an overdue SELF_CONFIRMATION cycle to EVIDENCE_REQUIRED when policy is enabled.
+ * Idempotent: preserves Original_Proof_Type, generates deterministic Verification_Code once,
+ * and never regenerates codes or duplicate audit logs on repeated runs.
+ */
+function upgradeCycleToOverdueEvidenceIfNeeded_(ss, tcSheet, cycle, config, actor, nowDate, skipWrite) {
+  var now = nowDate instanceof Date ? nowDate : getNow(config);
+  var policy = resolveEffectiveProofRequirement(cycle, config, now);
+  if (!policy.needsPersistUpgrade) {
+    return false;
+  }
+
+  if (!cycle.Original_Proof_Type) {
+    cycle.Original_Proof_Type = policy.originalProofType || PROOF_TYPE.SELF_CONFIRMATION;
+  }
+  cycle.Proof_Type = PROOF_TYPE.EVIDENCE_REQUIRED;
+  if (!cycle.Verification_Code) {
+    cycle.Verification_Code = generateVerificationCode(cycle.Cycle_ID);
+  }
+  if (!cycle.Evidence_Review_Status) {
+    cycle.Evidence_Review_Status = EVIDENCE_REVIEW_STATUS.NONE;
+  }
+  cycle.Updated_At = formatTimestampIST(now);
+
+  if (!skipWrite) {
+    writeSheetRowByIndex(tcSheet, HEADERS.TASK_CYCLES, cycle._rowIndex, cycle);
+  }
+
+  appendAuditLog(
+    ss,
+    actor || 'SYSTEM_POLICY',
+    'OVERDUE_EVIDENCE_REQUIRED_UPGRADE',
+    'CYCLE',
+    cycle.Cycle_ID,
+    {
+      taskId: cycle.Task_ID,
+      originalProofType: cycle.Original_Proof_Type,
+      effectiveProofType: cycle.Proof_Type,
+      verificationCode: cycle.Verification_Code
+    },
+    String(cycle.Is_Demo).toUpperCase() === 'TRUE',
+    config
+  );
+
+  return true;
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     calculateNextDueDate: calculateNextDueDate,
@@ -629,6 +678,7 @@ if (typeof module !== 'undefined') {
     syncEmployeeAssignmentsInternal_: syncEmployeeAssignmentsInternal_,
     syncProofTypeChanges: syncProofTypeChanges,
     syncProofTypeChangesInternal_: syncProofTypeChangesInternal_,
+    upgradeCycleToOverdueEvidenceIfNeeded_: upgradeCycleToOverdueEvidenceIfNeeded_,
     inspectAndRepairDeadlines: inspectAndRepairDeadlines,
     inspectAndRepairDeadlinesInternal_: inspectAndRepairDeadlinesInternal_
   };

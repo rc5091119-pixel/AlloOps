@@ -111,18 +111,22 @@ function refreshEmployeeDashboard(ssOverride) {
   // Active table header
   sheet.getRange(EMP_DASH.HEADER_ROW, 1, 1, EMP_DASH_HEADERS.length).setValues([EMP_DASH_HEADERS]);
 
+  var now = getNow(config);
   if (actionable.length > 0) {
     var rows = actionable.map(function (c) {
       var task = taskMap[c.Task_ID] || {};
       var recLabel = task.Recurrence_Type === RECURRENCE_TYPE.WORKING_DAILY
         ? 'Daily (Working Days)'
         : ('Every ' + (task.Recurrence_Days || '?') + ' days');
-      var proofInfo = c.Proof_Type;
-      if (c.Proof_Type === PROOF_TYPE.EVIDENCE_REQUIRED && c.Verification_Code) {
-        proofInfo = 'EVIDENCE_REQUIRED (Code: ' + c.Verification_Code + ')';
-      } else if (c.Proof_Type === PROOF_TYPE.TICKET_ID) {
+      var policy = resolveEffectiveProofRequirement(c, config, now);
+      var effProof = policy.effectiveProofType;
+      var effCode = c.Verification_Code || (effProof === PROOF_TYPE.EVIDENCE_REQUIRED ? generateVerificationCode(c.Cycle_ID) : '');
+      var proofInfo = effProof;
+      if (effProof === PROOF_TYPE.EVIDENCE_REQUIRED && effCode) {
+        proofInfo = 'EVIDENCE_REQUIRED (Code: ' + effCode + ')';
+      } else if (effProof === PROOF_TYPE.TICKET_ID) {
         proofInfo = 'TICKET_ID (enter in Col H)';
-      } else if (c.Proof_Type === PROOF_TYPE.SELF_CONFIRMATION) {
+      } else if (effProof === PROOF_TYPE.SELF_CONFIRMATION) {
         proofInfo = 'SELF_CONFIRMATION (check Col I)';
       }
 
@@ -142,10 +146,11 @@ function refreshEmployeeDashboard(ssOverride) {
     });
     sheet.getRange(EMP_DASH.DATA_START_ROW, 1, rows.length, EMP_DASH_HEADERS.length).setValues(rows);
 
-    // Insert checkboxes only on SELF_CONFIRMATION rows
+    // Insert checkboxes only when effective proof is SELF_CONFIRMATION
     if (typeof SpreadsheetApp !== 'undefined' && SpreadsheetApp.newDataValidation) {
       for (var r = 0; r < actionable.length; r++) {
-        if (actionable[r].Proof_Type === PROOF_TYPE.SELF_CONFIRMATION) {
+        var rowPolicy = resolveEffectiveProofRequirement(actionable[r], config, now);
+        if (rowPolicy.effectiveProofType === PROOF_TYPE.SELF_CONFIRMATION) {
           try {
             sheet.getRange(EMP_DASH.DATA_START_ROW + r, EMP_DASH.COL_DAILY_CONFIRM).insertCheckboxes();
           } catch (e) {}
@@ -299,18 +304,22 @@ function getEmployeeSidebarData(employeeFilter) {
     return true;
   });
 
+  var nowSide = getNow(config);
   return {
     isDemo: !!isDemo,
     employees: employees.map(function (e) { return String(e || ''); }),
     cycles: cycles.map(function (c) {
+      var policy = resolveEffectiveProofRequirement(c, config, nowSide);
+      var effProof = policy.effectiveProofType;
+      var effCode = c.Verification_Code || (effProof === PROOF_TYPE.EVIDENCE_REQUIRED ? generateVerificationCode(c.Cycle_ID) : '');
       return {
         cycleId: String(c.Cycle_ID || ''),
         taskName: String(c.Task_Name || ''),
         assignedTo: String(c.Assigned_To || ''),
         dueDate: normalizeDateString(c.Due_Date),
         status: String(c.Status || ''),
-        proofType: String(c.Proof_Type || ''),
-        verificationCode: String(c.Verification_Code || ''),
+        proofType: String(effProof || ''),
+        verificationCode: String(effCode || ''),
         reviewNotes: String(c.Evidence_Review_Notes || '')
       };
     })

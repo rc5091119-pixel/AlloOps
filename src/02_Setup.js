@@ -129,6 +129,14 @@ function initDataSheetHeaders_(sheet, headers) {
     var firstCell = sheet.getRange(1, 1).getValue();
     if (!firstCell) {
       sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    } else {
+      // Non-destructively append any newly added trailing headers
+      var existingHeaders = sheet.getRange(1, 1, 1, headers.length).getValues()[0];
+      for (var i = 0; i < headers.length; i++) {
+        if (!existingHeaders[i]) {
+          sheet.getRange(1, i + 1).setValue(headers[i]);
+        }
+      }
     }
   }
 }

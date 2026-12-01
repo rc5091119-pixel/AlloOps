@@ -203,6 +203,7 @@ function refreshManagerDashboard(ssOverride) {
     sheet.getRange(queueHeaderRow + 1, 1).setValue('No overdue tasks or pending evidence reviews.');
   }
 
+  var now = getNow(config);
   // Due Today (Pending Employee Action)
   var todayTitleRow = queueHeaderRow + 1 + Math.max(queue.length, 1) + 2;
   sheet.getRange(todayTitleRow, 1).setValue('Due Today (Pending Employee Action)');
@@ -211,7 +212,8 @@ function refreshManagerDashboard(ssOverride) {
   if (dueToday.length > 0) {
     dueToday.sort(function (a, b) { return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date)); });
     var todayRows = dueToday.map(function (c) {
-      return [c.Cycle_ID, c.Task_Name, c.Assigned_To, normalizeDateString(c.Due_Date), c.Due_Timestamp, c.Proof_Type];
+      var effProof = resolveEffectiveProofRequirement(c, config, now).effectiveProofType;
+      return [c.Cycle_ID, c.Task_Name, c.Assigned_To, normalizeDateString(c.Due_Date), c.Due_Timestamp, effProof];
     });
     sheet.getRange(todayHeaderRow + 1, 1, todayRows.length, 6).setValues(todayRows);
   } else {
@@ -226,7 +228,8 @@ function refreshManagerDashboard(ssOverride) {
   if (upcoming.length > 0) {
     upcoming.sort(function (a, b) { return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date)); });
     var upRows = upcoming.slice(0, 20).map(function (c) {
-      return [c.Cycle_ID, c.Task_Name, c.Assigned_To, normalizeDateString(c.Due_Date), c.Due_Timestamp, c.Proof_Type];
+      var effProof = resolveEffectiveProofRequirement(c, config, now).effectiveProofType;
+      return [c.Cycle_ID, c.Task_Name, c.Assigned_To, normalizeDateString(c.Due_Date), c.Due_Timestamp, effProof];
     });
     sheet.getRange(upHeaderRow + 1, 1, upRows.length, 6).setValues(upRows);
   } else {
