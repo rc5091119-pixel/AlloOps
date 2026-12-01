@@ -9,6 +9,9 @@
 function buildRoleMenuDescriptor(actorEmail, ssOverride) {
   var ss = getSpreadsheet(ssOverride);
   var roleCtx = getUserRoleContext(actorEmail, ss);
+  var evalActive = (typeof isEvaluatorMenuVisible_ === 'function')
+    ? isEvaluatorMenuVisible_(ss)
+    : ((typeof isEvaluatorModeActive_ === 'function') && isEvaluatorModeActive_(ss));
   if (roleCtx.isManager) {
     return {
       role: roleCtx.role,
@@ -16,7 +19,8 @@ function buildRoleMenuDescriptor(actorEmail, ssOverride) {
       showManagerSidebar: true,
       showAdminMenu: true,
       showDemoMenu: true,
-      showEmployeeRefreshOnly: false
+      showEmployeeRefreshOnly: false,
+      showEvaluatorWizard: evalActive
     };
   }
   if (roleCtx.role === 'EMPLOYEE') {
@@ -26,7 +30,8 @@ function buildRoleMenuDescriptor(actorEmail, ssOverride) {
       showManagerSidebar: false,
       showAdminMenu: false,
       showDemoMenu: false,
-      showEmployeeRefreshOnly: true
+      showEmployeeRefreshOnly: true,
+      showEvaluatorWizard: evalActive
     };
   }
   return {
@@ -35,75 +40,126 @@ function buildRoleMenuDescriptor(actorEmail, ssOverride) {
     showManagerSidebar: false,
     showAdminMenu: false,
     showDemoMenu: false,
-    showEmployeeRefreshOnly: false
+    showEmployeeRefreshOnly: false,
+    showEvaluatorWizard: evalActive
   };
 }
 
 function onOpen() {
-  if (typeof SpreadsheetApp === 'undefined' || !SpreadsheetApp.getUi) return;
+  rebuildAlloOpsMenu_(getSpreadsheet());
+}
+
+/**
+ * Builds or rebuilds the AlloOps custom menu using the current execution context's
+ * authenticated identity. Safe to call from simple onOpen() as well as authenticated
+ * menu actions (Check My Access, Refresh My Access, Evaluator Setup Wizard).
+ */
+function rebuildAlloOpsMenu_(ssOverride) {
+  if (typeof SpreadsheetApp === 'undefined' || !SpreadsheetApp.getUi) return null;
   var ui = SpreadsheetApp.getUi();
-  var desc = buildRoleMenuDescriptor(getCurrentActorEmail(), getSpreadsheet());
+  var ss = getSpreadsheet(ssOverride);
   var root = ui.createMenu('AlloOps');
 
-  if (desc.showEmployeeSidebar) {
-    root.addItem('Open Employee Action Sidebar', 'showEmployeeSidebar');
-  }
-  if (desc.showManagerSidebar) {
-    root.addItem('Open Manager Review Sidebar', 'showManagerSidebar');
-  }
+  try {
+    var desc = buildRoleMenuDescriptor(getCurrentActorEmail(), ss);
 
-  if (desc.showEmployeeRefreshOnly) {
-    root.addItem('Refresh My Task View', 'menuRefreshEmployeeDashboard');
+    if (desc.showEmployeeSidebar) {
+      root.addItem('Open Employee Action Sidebar', 'showEmployeeSidebar');
+    }
+    if (desc.showManagerSidebar) {
+      root.addItem('Open Manager Review Sidebar', 'showManagerSidebar');
+    }
+
+    if (desc.showEmployeeRefreshOnly) {
+      root.addItem('Refresh My Task View', 'menuRefreshEmployeeDashboard');
+      if (desc.showEvaluatorWizard) {
+        root.addSeparator()
+          .addItem('Refresh My Access', 'menuRefreshMyAccess')
+          .addItem('Open Evaluator Setup Wizard', 'showEvaluatorWizard');
+      }
+      root.addToUi();
+      return desc;
+    }
+
+    if (!desc.showManagerSidebar) {
+      root.addItem('Check My Access', 'menuCheckMyAccess');
+      if (desc.showEvaluatorWizard) {
+        root.addSeparator()
+          .addItem('Refresh My Access', 'menuRefreshMyAccess')
+          .addItem('Open Evaluator Setup Wizard', 'showEvaluatorWizard');
+      }
+      root.addToUi();
+      return desc;
+    }
+
+    var demoMenu = ui.createMenu('Demo & Testing')
+      .addItem('Enable Demo Mode (Dry-Run)', 'menuEnableDemoMode')
+      .addItem('Seed Demo Scenario', 'menuSeedDemoScenario')
+      .addItem('Simulate +65 Min (Trigger Escalation)', 'menuAdvanceDemoTime65Min')
+      .addItem('Reset Demo Data', 'menuResetDemoData')
+      .addSeparator()
+      .addItem('Disable Demo Mode (Return to LIVE)', 'menuDisableDemoMode')
+      .addSeparator()
+      .addItem('Run Test Batch 1 (Tests 1-2: Recurrence & Ticket)', 'menuRunLiveTestBatch1')
+      .addItem('Run Test Batch 2 (Test 3: Daily Task)', 'menuRunLiveTestBatch2')
+      .addItem('Run Test Batch 3 (Tests 4-5: Alert & Ack)', 'menuRunLiveTestBatch3')
+      .addItem('Run Test Batch 4 (Tests 6-8: Escalation & Dedupe)', 'menuRunLiveTestBatch4')
+      .addItem('Resume Remaining Test Batches', 'menuRunLiveTests')
+      .addItem('View Consolidated Test Report', 'menuViewLiveTestReport')
+      .addItem('Clear Saved Test Results', 'menuClearLiveTestResults')
+      .addItem('Recover Interrupted Test State', 'menuRecoverLiveTestState');
+
+    var adminMenu = ui.createMenu('Admin & Setup')
+      .addItem('Run setupSystem() (Idempotent)', 'menuSetupSystem')
+      .addItem('Migrate Missing Configuration', 'menuMigrateConfig')
+      .addItem('Install Time-Driven Triggers', 'menuInstallTriggers')
+      .addItem('Remove AlloOps Triggers', 'menuRemoveTriggers')
+      .addItem('Sync Employee Assignments', 'menuSyncEmployeeAssignments')
+      .addItem('Sync Proof Type Changes', 'menuSyncProofTypeChanges')
+      .addItem('Sync Recurrence Changes', 'menuSyncRecurrenceChanges')
+      .addItem('Inspect Deadlines (Dry-Run)', 'menuInspectDeadlines')
+      .addItem('Repair Eligible Pending Deadlines', 'menuRepairDeadlines')
+      .addSeparator()
+      .addItem('Set Daily Mode: SELF_CONFIRMATION', 'menuSetDailySelfConfirm')
+      .addItem('Set Daily Mode: EVIDENCE_REQUIRED', 'menuSetDailyEvidence');
+
+    root
+      .addSeparator()
+      .addItem('Refresh Dashboards', 'menuRefreshDashboards')
+      .addItem('Run SLA Monitor Now', 'menuRunSLAMonitor')
+      .addItem('Generate Recurring Cycles', 'menuGenerateCycles')
+      .addSeparator()
+      .addSubMenu(demoMenu)
+      .addSubMenu(adminMenu);
+
+    if (desc.showEvaluatorWizard) {
+      root.addSeparator()
+        .addItem('Refresh My Access', 'menuRefreshMyAccess')
+        .addItem('Open Evaluator Setup Wizard', 'showEvaluatorWizard');
+    }
     root.addToUi();
-    return;
+    return desc;
+  } catch (e) {
+    var fallbackMenu = ui.createMenu('AlloOps')
+      .addItem('Open Employee Action Sidebar', 'showEmployeeSidebar')
+      .addItem('Check My Access', 'menuCheckMyAccess');
+    if ((typeof isEvaluatorMenuVisible_ === 'function') && isEvaluatorMenuVisible_(ss)) {
+      fallbackMenu.addSeparator()
+        .addItem('Refresh My Access', 'menuRefreshMyAccess')
+        .addItem('Open Evaluator Setup Wizard', 'showEvaluatorWizard');
+    }
+    fallbackMenu.addToUi();
+    return null;
   }
+}
 
-  if (!desc.showManagerSidebar) {
-    root.addItem('Check My Access', 'menuCheckMyAccess');
-    root.addToUi();
-    return;
-  }
-
-  var demoMenu = ui.createMenu('Demo & Testing')
-    .addItem('Enable Demo Mode (Dry-Run)', 'menuEnableDemoMode')
-    .addItem('Seed Demo Scenario', 'menuSeedDemoScenario')
-    .addItem('Simulate +65 Min (Trigger Escalation)', 'menuAdvanceDemoTime65Min')
-    .addItem('Reset Demo Data', 'menuResetDemoData')
-    .addSeparator()
-    .addItem('Disable Demo Mode (Return to LIVE)', 'menuDisableDemoMode')
-    .addSeparator()
-    .addItem('Run Test Batch 1 (Tests 1-2: Recurrence & Ticket)', 'menuRunLiveTestBatch1')
-    .addItem('Run Test Batch 2 (Test 3: Daily Task)', 'menuRunLiveTestBatch2')
-    .addItem('Run Test Batch 3 (Tests 4-5: Alert & Ack)', 'menuRunLiveTestBatch3')
-    .addItem('Run Test Batch 4 (Tests 6-8: Escalation & Dedupe)', 'menuRunLiveTestBatch4')
-    .addItem('Resume Remaining Test Batches', 'menuRunLiveTests')
-    .addItem('View Consolidated Test Report', 'menuViewLiveTestReport')
-    .addItem('Clear Saved Test Results', 'menuClearLiveTestResults')
-    .addItem('Recover Interrupted Test State', 'menuRecoverLiveTestState');
-
-  var adminMenu = ui.createMenu('Admin & Setup')
-    .addItem('Run setupSystem() (Idempotent)', 'menuSetupSystem')
-    .addItem('Migrate Missing Configuration', 'menuMigrateConfig')
-    .addItem('Install Time-Driven Triggers', 'menuInstallTriggers')
-    .addItem('Remove AlloOps Triggers', 'menuRemoveTriggers')
-    .addItem('Sync Employee Assignments', 'menuSyncEmployeeAssignments')
-    .addItem('Sync Proof Type Changes', 'menuSyncProofTypeChanges')
-    .addItem('Sync Recurrence Changes', 'menuSyncRecurrenceChanges')
-    .addItem('Inspect Deadlines (Dry-Run)', 'menuInspectDeadlines')
-    .addItem('Repair Eligible Pending Deadlines', 'menuRepairDeadlines')
-    .addSeparator()
-    .addItem('Set Daily Mode: SELF_CONFIRMATION', 'menuSetDailySelfConfirm')
-    .addItem('Set Daily Mode: EVIDENCE_REQUIRED', 'menuSetDailyEvidence');
-
-  root
-    .addSeparator()
-    .addItem('Refresh Dashboards', 'menuRefreshDashboards')
-    .addItem('Run SLA Monitor Now', 'menuRunSLAMonitor')
-    .addItem('Generate Recurring Cycles', 'menuGenerateCycles')
-    .addSeparator()
-    .addSubMenu(demoMenu)
-    .addSubMenu(adminMenu)
-    .addToUi();
+function showEvaluatorWizard() {
+  var ss = getSpreadsheet();
+  assertEvaluatorWizardAuthorized_(ss, getCurrentActorEmail());
+  var html = HtmlService.createHtmlOutputFromFile('EvaluatorWizard')
+    .setTitle('AlloOps — Evaluator Setup Wizard')
+    .setWidth(420);
+  SpreadsheetApp.getUi().showSidebar(html);
 }
 
 function showEmployeeSidebar() {
@@ -675,11 +731,26 @@ function assertAdminMenuAuthorized_(actionName) {
 }
 
 function menuCheckMyAccess() {
-  var roleCtx = getUserRoleContext(getCurrentActorEmail(), getSpreadsheet());
+  var ss = getSpreadsheet();
+  var roleCtx = getUserRoleContext(getCurrentActorEmail(), ss);
+  if (roleCtx.isAuthenticated) {
+    rebuildAlloOpsMenu_(ss);
+  }
   var msg = roleCtx.isAuthenticated
-    ? ('Signed in as: ' + roleCtx.email + '\nRole: ' + roleCtx.role)
+    ? ('Signed in as: ' + roleCtx.email + '\nRole: ' + roleCtx.role + '\nAlloOps menu has been refreshed for your role.')
     : 'User identity unavailable from Google Session. Sign in with an authorized Google account.';
-  SpreadsheetApp.getUi().alert(msg);
+  if (typeof SpreadsheetApp !== 'undefined' && SpreadsheetApp.getUi) {
+    var ui = SpreadsheetApp.getUi();
+    if (ui && ui.alert) {
+      ui.alert(msg);
+      return;
+    }
+  }
+  toastSafe_(ss, msg, 'AlloOps Access');
+}
+
+function menuRefreshMyAccess() {
+  return menuCheckMyAccess();
 }
 
 function menuRefreshEmployeeDashboard() {

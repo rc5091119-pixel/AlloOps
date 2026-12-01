@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    body { font-family: Arial, sans-serif; margin: 14px; color: #202124; font-size: 13px; }
+    h2 { margin: 0 0 6px 0; color: #1F3A5F; font-size: 16px; }
+    .note { background: #E8F0FE; color: #174EA6; padding: 8px; border-radius: 4px; font-size: 12px; margin-bottom: 10px; }
+    .warn { background: #FEF7E0; color: #8A5A00; padding: 8px; border-radius: 4px; font-size: 12px; margin-top: 8px; }
+    label { display: block; font-weight: bold; margin: 10px 0 4px 0; }
+    input[type="text"], input[type="email"] { width: 100%; box-sizing: border-box; padding: 7px; border: 1px solid #DADCE0; border-radius: 4px; }
+    .check-row { margin-top: 10px; display: flex; align-items: flex-start; gap: 6px; font-size: 12px; }
+    button { margin-top: 14px; width: 100%; padding: 9px; border: none; border-radius: 4px; background: #1F3A5F; color: #FFF; font-weight: bold; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .msg { margin-top: 10px; padding: 8px; border-radius: 4px; display: none; font-size: 12px; }
+    .msg-ok { background: #E6F4EA; color: #137333; display: block; }
+    .msg-err { background: #FDECEA; color: #B3261E; display: block; }
+    .meta { color: #5F6368; font-size: 11px; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <h2>Evaluator Setup Wizard</h2>
+  <div class="note">
+    Configure this dedicated submission copy with your own Google account(s) without editing source code.
+    Existing task history, logs, and production mode safeguards are preserved.
+  </div>
+
+  <div id="signedInAs" class="meta">Loading session...</div>
+
+  <label for="managerEmail">Manager Email (receives alerts &amp; approves evidence)</label>
+  <input type="email" id="managerEmail" placeholder="manager@example.com">
+
+  <label for="leadershipEmails">Leadership Emails (comma-separated, receives SLA escalations)</label>
+  <input type="text" id="leadershipEmails" placeholder="leader1@example.com, leader2@example.com">
+
+  <label for="empA">Employee A Email (Daily Task)</label>
+  <input type="email" id="empA" placeholder="employee.a@example.com">
+
+  <label for="empB">Employee B Email (7-Day Task)</label>
+  <input type="email" id="empB" placeholder="employee.b@example.com">
+
+  <label for="empC">Employee C Email (15-Day &amp; 30-Day Tasks)</label>
+  <input type="email" id="empC" placeholder="employee.c@example.com">
+
+  <div class="check-row">
+    <input type="checkbox" id="installTriggers" checked>
+    <span>Install 15-min SLA Monitor &amp; daily 08:30 IST triggers under my Google account (idempotent)</span>
+  </div>
+
+  <div class="check-row">
+    <input type="checkbox" id="enableRealEmails" onchange="toggleConfirm()">
+    <span>Disable DRY_RUN_MODE and send actual Gmail notifications (off by default)</span>
+  </div>
+
+  <div id="confirmBox" class="warn" style="display:none;">
+    <div class="check-row" style="margin-top:0;">
+      <input type="checkbox" id="confirmRealEmails">
+      <span>I confirm that the configured Manager and Leadership email addresses above are test accounts I control.</span>
+    </div>
+  </div>
+
+  <button id="saveBtn" onclick="saveSetup()">Initialize Evaluation Environment</button>
+  <div id="statusMsg" class="msg"></div>
+
+  <script>
+    function showMsg(text, isErr) {
+      var el = document.getElementById('statusMsg');
+      el.className = 'msg ' + (isErr ? 'msg-err' : 'msg-ok');
+      el.textContent = text;
+    }
+
+    function toggleConfirm() {
+      var checked = document.getElementById('enableRealEmails').checked;
+      document.getElementById('confirmBox').style.display = checked ? 'block' : 'none';
+      if (!checked) document.getElementById('confirmRealEmails').checked = false;
+    }
+
+    function loadWizard() {
+      google.script.run
+        .withSuccessHandler(function(data) {
+          document.getElementById('signedInAs').textContent =
+            'Signed in as: ' + data.actorEmail + ' | Triggers installed: ' + data.installedTriggerCount;
+          document.getElementById('managerEmail').value = data.managerEmail || data.actorEmail || '';
+          document.getElementById('leadershipEmails').value = data.leadershipEmails || data.actorEmail || '';
+          var emps = data.employeeEmails || {};
+          document.getElementById('empA').value = emps['Employee A'] || data.actorEmail || '';
+          document.getElementById('empB').value = emps['Employee B'] || data.actorEmail || '';
+          document.getElementById('empC').value = emps['Employee C'] || data.actorEmail || '';
+          document.getElementById('enableRealEmails').checked = !data.dryRunMode;
+          toggleConfirm();
+        })
+        .withFailureHandler(function(err) {
+          showMsg((err && err.message) ? err.message : String(err), true);
+          document.getElementById('saveBtn').disabled = true;
+        })
+        .getEvaluatorWizardData();
+    }
+
+    function saveSetup() {
+      var btn = document.getElementById('saveBtn');
+      btn.disabled = true;
+      var payload = {
+        managerEmail: document.getElementById('managerEmail').value.trim(),
+        leadershipEmails: document.getElementById('leadershipEmails').value.trim(),
+        employeeEmails: {
+          'Employee A': document.getElementById('empA').value.trim(),
+          'Employee B': document.getElementById('empB').value.trim(),
+          'Employee C': document.getElementById('empC').value.trim()
+        },
+        installTriggers: document.getElementById('installTriggers').checked,
+        enableRealEmails: document.getElementById('enableRealEmails').checked,
+        confirmRealEmails: document.getElementById('confirmRealEmails').checked
+      };
+      google.script.run
+        .withSuccessHandler(function(res) {
+          btn.disabled = false;
+          showMsg(
+            'Initialized! Manager: ' + res.managerEmail +
+            ' | DRY_RUN_MODE: ' + res.dryRunMode +
+            ' | Triggers: ' + (res.triggersInstalled ? ('Installed (owner: ' + res.triggerOwner + ')') : 'Unchanged') +
+            ' | AlloOps menu updated for your Manager role (use Refresh My Access anytime if needed).',
+            false
+          );
+        })
+        .withFailureHandler(function(err) {
+          btn.disabled = false;
+          showMsg((err && err.message) ? err.message : String(err), true);
+        })
+        .initializeEvaluatorEnvironment(payload);
+    }
+
+    loadWizard();
+  </script>
+</body>
+</html>

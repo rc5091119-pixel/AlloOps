@@ -224,9 +224,10 @@ function parseA1Range(a1) {
 }
 
 class MockSpreadsheet {
-  constructor(url = 'https://docs.google.com/spreadsheets/d/mock-alloops') {
+  constructor(url = 'https://docs.google.com/spreadsheets/d/mock-alloops', id = 'mock-alloops-id') {
     this.sheets = {};
     this.url = url;
+    this.id = id;
     this.toasts = [];
   }
   getSheetByName(name) { return this.sheets[name] || null; }
@@ -235,14 +236,29 @@ class MockSpreadsheet {
     this.sheets[name] = s;
     return s;
   }
+  getId() { return this.id; }
+  setId(id) { this.id = id; }
   getUrl() { return this.url; }
   toast(msg, title) { this.toasts.push({ msg, title }); }
 }
 
 function createGasContext(options = {}) {
-  const ss = new MockSpreadsheet();
+  const ss = new MockSpreadsheet(
+    options.spreadsheetUrl || 'https://docs.google.com/spreadsheets/d/mock-alloops',
+    options.spreadsheetId || 'mock-alloops-id'
+  );
   const sentEmails = [];
   const driveFiles = {};
+  const createdMenus = [];
+  const alerts = [];
+  const makeMockMenu = (title) => {
+    const m = { title, items: [], subMenus: [] };
+    m.addItem = (label, fn) => { m.items.push({ label, fn }); return m; };
+    m.addSeparator = () => { m.items.push({ separator: true }); return m; };
+    m.addSubMenu = (sub) => { m.subMenus.push(sub); return m; };
+    m.addToUi = () => { createdMenus.push(m); return m; };
+    return m;
+  };
   const driveFolders = {
     'folder-default': {
       id: 'folder-default',
@@ -294,6 +310,10 @@ function createGasContext(options = {}) {
     Object,
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ss,
+      getUi: () => ({
+        createMenu: (title) => makeMockMenu(title),
+        alert: (msg) => { alerts.push(msg); }
+      }),
       newDataValidation: () => ({
         requireValueInList: (vals) => ({
           setAllowInvalid: () => ({ build: () => ({ values: vals }) })
@@ -451,6 +471,8 @@ function createGasContext(options = {}) {
     lockState,
     scriptProps,
     triggers,
+    createdMenus,
+    alerts,
     setActiveUser: (email) => { activeUserEmail = email; },
     setMailFailCount: (n) => { mailFailCount = n; },
     setMailQuota: (q) => { mailQuota = q; },

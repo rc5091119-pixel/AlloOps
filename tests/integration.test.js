@@ -1908,3 +1908,216 @@ test('Regression (P1 LiveTestRunner): All 4 isolated batches pass independently 
   assert.equal(ctx.readSheetObjects(ss.getSheetByName('Task_Master')).length, tmBefore);
   assert.equal(ctx.readSheetObjects(ss.getSheetByName('Task_Cycles')).length, tcBefore);
 });
+
+test('Evaluator Setup Wizard: Production protection, submission binding, email validation, DRY_RUN default, idempotency, and isolation', () => {
+  const env = setupLiveWithTime('2026-12-01T10:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser, triggers } = env;
+  ctx.generateCyclesForAllTasks();
+
+  const origFolderId = ctx.loadConfig(ss).EVIDENCE_FOLDER_ID;
+  const origCyclesCount = ctx.readSheetObjects(ss.getSheetByName('Task_Cycles')).length;
+
+  // 1. Production authorization remains unchanged: evaluator mode is disabled by default
+  assert.equal(ctx.isEvaluatorModeActive_(ss), false);
+  assert.equal(ctx.buildRoleMenuDescriptor('employee.a@example.com', ss).showEvaluatorWizard, false);
+  assert.equal(ctx.buildRoleMenuDescriptor('manager@allo.test', ss).showEvaluatorWizard, false);
+  setActiveUser('employee.a@example.com');
+  assert.throws(() => ctx.initializeEvaluatorEnvironment({ managerEmail: 'employee.a@example.com' }, ss), /disabled on this spreadsheet/);
+
+  // 2. Unauthorized users (employees / anonymous / outsiders) cannot enable evaluator mode in production
+  assert.throws(() => ctx.enableSubmissionEvaluatorMode(ss), /Unauthorized/);
+  setActiveUser('system/anonymous');
+  assert.throws(() => ctx.enableSubmissionEvaluatorMode(ss), /User identity unavailable/);
+
+  // 3. Manager designates the submission copy; unauthenticated users still cannot initialize
+  setActiveUser('manager@allo.test');
+  const enRes = ctx.enableSubmissionEvaluatorMode(ss);
+  assert.equal(enRes.ok, true);
+  assert.equal(enRes.dryRunMode, 'TRUE');
+  assert.equal(ctx.isEvaluatorModeActive_(ss), true);
+
+  setActiveUser('system/anonymous');
+  assert.throws(() => ctx.getEvaluatorWizardData(ss), /Authentication required/);
+  assert.throws(() => ctx.initializeEvaluatorEnvironment({ managerEmail: 'eval@example.com' }, ss), /Authentication required/);
+
+  // 4. Authenticated evaluator (unknown prior to init) sees Wizard & configures Manager, multiple Leadership, and Employee emails
+  setActiveUser('hiring.evaluator@company.com');
+  assert.equal(ctx.buildRoleMenuDescriptor('hiring.evaluator@company.com', ss).showEvaluatorWizard, true);
+  const wizData = ctx.getEvaluatorWizardData(ss);
+  assert.equal(wizData.dryRunMode, true);
+
+  // 5. Invalid email addresses are rejected
+  assert.throws(() => ctx.initializeEvaluatorEnvironment({ managerEmail: 'not-an-email' }, ss), /Invalid Manager Email/);
+  assert.throws(() => ctx.initializeEvaluatorEnvironment({
+    managerEmail: 'hiring.evaluator@company.com',
+    leadershipEmails: 'good@company.com, bad-email'
+  }, ss), /Invalid Leadership Email/);
+  assert.throws(() => ctx.initializeEvaluatorEnvironment({
+    managerEmail: 'hiring.evaluator@company.com',
+    employeeEmails: { 'Employee A': 'bad' }
+  }, ss), /Invalid email for Employee A/);
+
+  // 6. Successful initialization keeps DRY_RUN_MODE=TRUE by default, creates separate evidence folder, updates Task_Master & trusted auth
+  const init1 = ctx.initializeEvaluatorEnvironment({
+    managerEmail: 'hiring.evaluator@company.com',
+    leadershipEmails: 'vp.ops@company.com, ceo@company.com',
+    employeeEmails: {
+      'Employee A': 'eval.emp.a@company.com',
+      'Employee B': 'eval.emp.b@company.com',
+      'Employee C': 'eval.emp.c@company.com'
+    },
+    installTriggers: true,
+    enableRealEmails: true,
+    confirmRealEmails: false // Missing explicit confirmation -> MUST stay DRY_RUN=TRUE!
+  }, ss);
+  assert.equal(init1.ok, true);
+  assert.equal(init1.dryRunMode, 'TRUE');
+  assert.equal(init1.triggersInstalled, true);
+  assert.equal(init1.triggerOwner, 'hiring.evaluator@company.com');
+  assert.equal(triggers.length, 2);
+  assert.notEqual(init1.evidenceFolderId, origFolderId);
+
+  const cfgAfter = ctx.loadConfig(ss);
+  assert.equal(cfgAfter.MANAGER_EMAIL, 'hiring.evaluator@company.com');
+  assert.equal(cfgAfter.LEADERSHIP_EMAILS, 'vp.ops@company.com, ceo@company.com');
+  assert.equal(cfgAfter.DRY_RUN_MODE, 'TRUE');
+  assert.equal(ctx.getTrustedAuthConfig_(ss).MANAGER_EMAIL, 'hiring.evaluator@company.com');
+  assert.equal(ctx.buildRoleMenuDescriptor('hiring.evaluator@company.com', ss).showManagerSidebar, true);
+
+  // Explicit confirmation + valid emails can disable DRY_RUN_MODE when evaluator intentionally chooses
+  const initReal = ctx.initializeEvaluatorEnvironment({
+    managerEmail: 'hiring.evaluator@company.com',
+    leadershipEmails: 'vp.ops@company.com, ceo@company.com',
+    employeeEmails: {
+      'Employee A': 'eval.emp.a@company.com',
+      'Employee B': 'eval.emp.b@company.com',
+      'Employee C': 'eval.emp.c@company.com'
+    },
+    installTriggers: true,
+    enableRealEmails: true,
+    confirmRealEmails: true
+  }, ss);
+  assert.equal(initReal.dryRunMode, 'FALSE');
+
+  // 7. Repeated initialization is idempotent: zero duplicate triggers & existing Task_Cycles preserved
+  assert.equal(triggers.length, 2);
+  assert.equal(ctx.readSheetObjects(ss.getSheetByName('Task_Cycles')).length, origCyclesCount);
+  const audits = ctx.readSheetObjects(ss.getSheetByName('Audit_Log'));
+  assert.ok(audits.some((a) => a.Action === 'EVALUATOR_SETUP_COMPLETED' && a.Actor === 'hiring.evaluator@company.com'));
+
+  // 8. Isolation: different spreadsheet ID rejects evaluator mode (prevents copy/original cross-contamination)
+  ss.setId('different-original-spreadsheet-id');
+  assert.equal(ctx.isEvaluatorModeActive_(ss), false);
+  assert.throws(() => ctx.initializeEvaluatorEnvironment({ managerEmail: 'hiring.evaluator@company.com' }, ss), /disabled on this spreadsheet/);
+});
+
+test('Evaluator Setup Wizard: Blank onOpen identity menu visibility, production/mismatched-ID hiding, and explicit-invocation auth', () => {
+  const env = setupLiveWithTime('2026-12-01T10:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser } = env;
+
+  // 1. Production mode with blank identity: wizard menu hidden
+  const prodBlankDesc = ctx.buildRoleMenuDescriptor('', ss);
+  assert.equal(prodBlankDesc.showEvaluatorWizard, false);
+  assert.equal(prodBlankDesc.showManagerSidebar, false);
+  assert.equal(prodBlankDesc.showAdminMenu, false);
+
+  // Enable evaluator mode on designated submission copy
+  ctx.enableSubmissionEvaluatorMode(ss);
+
+  // 2. Evaluator mode enabled with blank onOpen user identity: wizard menu visible, manager/admin menus still hidden
+  const evalBlankDesc = ctx.buildRoleMenuDescriptor('', ss);
+  assert.equal(evalBlankDesc.showEvaluatorWizard, true);
+  assert.equal(evalBlankDesc.showManagerSidebar, false);
+  assert.equal(evalBlankDesc.showAdminMenu, false);
+
+  // 3. Mismatched spreadsheet ID: wizard menu hidden even when evaluator mode was enabled for another ID
+  const origId = ss.getId();
+  ss.setId('mismatched-spreadsheet-id');
+  const mismatchDesc = ctx.buildRoleMenuDescriptor('', ss);
+  assert.equal(mismatchDesc.showEvaluatorWizard, false);
+  ss.setId(origId);
+
+  // 4. Unauthenticated explicit invocation / initialization: rejected with troubleshooting message
+  setActiveUser('system/anonymous');
+  assert.throws(() => ctx.getEvaluatorWizardData(ss), /Authentication required: Google Apps Script could not identify your Google account email/);
+  assert.throws(() => ctx.initializeEvaluatorEnvironment({ managerEmail: 'eval2@gmail.com' }, ss), /Authentication required/);
+
+  // 5. Authenticated evaluator initialization: allowed
+  setActiveUser('eval2@gmail.com');
+  const initRes = ctx.initializeEvaluatorEnvironment({ managerEmail: 'eval2@gmail.com' }, ss);
+  assert.equal(initRes.ok, true);
+  assert.equal(initRes.managerEmail, 'eval2@gmail.com');
+  assert.equal(initRes.dryRunMode, 'TRUE');
+});
+
+test('Evaluator Setup Wizard: Actual onOpen() adds Open Evaluator Setup Wizard for UNAUTHORIZED external Editor (including AuthMode.LIMITED)', () => {
+  const env = setupLiveWithTime('2026-12-01T10:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser, createdMenus } = env;
+
+  // Enable evaluator mode on submission copy
+  ctx.enableSubmissionEvaluatorMode(ss);
+
+  // 1. Unauthorized external Editor with authenticated email (e.g. sunny5ranjan@gmail.com -> Role: UNAUTHORIZED)
+  setActiveUser('external.editor@gmail.com');
+  assert.equal(ctx.getUserRoleContext('external.editor@gmail.com', ss).role, 'UNAUTHORIZED');
+  ctx.onOpen();
+  assert.equal(createdMenus.length, 1);
+  const menuItems1 = createdMenus[0].items.filter((i) => !i.separator).map((i) => i.label);
+  assert.ok(menuItems1.includes('Open Employee Action Sidebar'));
+  assert.ok(menuItems1.includes('Check My Access'));
+  assert.ok(menuItems1.includes('Open Evaluator Setup Wizard'));
+
+  // 2. Simulate AuthMode.LIMITED in simple onOpen() where PropertiesService.getScriptProperties() throws & identity is blank
+  setActiveUser('system/anonymous');
+  const origGetScriptProps = ctx.PropertiesService.getScriptProperties;
+  ctx.PropertiesService.getScriptProperties = () => {
+    throw new Error('AuthMode.LIMITED: ScriptProperties unavailable');
+  };
+  ctx.onOpen();
+  assert.equal(createdMenus.length, 2);
+  const menuItems2 = createdMenus[1].items.filter((i) => !i.separator).map((i) => i.label);
+  assert.ok(menuItems2.includes('Open Evaluator Setup Wizard'));
+
+  // Restore ScriptProperties and verify server-side check still blocks unauthenticated wizard open/submit
+  ctx.PropertiesService.getScriptProperties = origGetScriptProps;
+  assert.throws(() => ctx.getEvaluatorWizardData(ss), /Authentication required/);
+});
+
+test('Evaluator Setup Wizard: Immediate Manager menu rebuild after init, Refresh My Access visibility, and Check My Access menu upgrade', () => {
+  const env = setupLiveWithTime('2026-12-01T10:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser, createdMenus, alerts } = env;
+
+  ctx.enableSubmissionEvaluatorMode(ss);
+
+  // 1. External evaluator initializes their own email as Manager -> menu immediately rebuilds with full Manager submenus
+  setActiveUser('ext.evaluator@gmail.com');
+  const res = ctx.initializeEvaluatorEnvironment({ managerEmail: 'ext.evaluator@gmail.com' }, ss);
+  assert.equal(res.ok, true);
+  assert.equal(ctx.getTrustedAuthConfig_(ss).MANAGER_EMAIL, 'ext.evaluator@gmail.com');
+  assert.equal(createdMenus.length, 1);
+  const initMenu = createdMenus[0];
+  assert.ok(initMenu.items.some((i) => i.label === 'Open Manager Review Sidebar'));
+  assert.ok(initMenu.items.some((i) => i.label === 'Refresh My Access'));
+  assert.ok(initMenu.items.some((i) => i.label === 'Open Evaluator Setup Wizard'));
+  assert.ok(initMenu.subMenus.some((s) => s.title === 'Demo & Testing'));
+  assert.ok(initMenu.subMenus.some((s) => s.title === 'Admin & Setup'));
+
+  // 2. Simulate browser reload where simple onOpen() runs with blank identity -> Refresh My Access & Wizard still visible
+  setActiveUser('system/anonymous');
+  ctx.onOpen();
+  assert.equal(createdMenus.length, 2);
+  const reloadMenu = createdMenus[1];
+  assert.ok(!reloadMenu.items.some((i) => i.label === 'Open Manager Review Sidebar'));
+  assert.ok(reloadMenu.items.some((i) => i.label === 'Check My Access'));
+  assert.ok(reloadMenu.items.some((i) => i.label === 'Refresh My Access'));
+  assert.ok(reloadMenu.items.some((i) => i.label === 'Open Evaluator Setup Wizard'));
+
+  // 3. Clicking Check My Access / Refresh My Access runs in authenticated context and restores full Manager menu
+  setActiveUser('ext.evaluator@gmail.com');
+  ctx.menuCheckMyAccess();
+  assert.equal(createdMenus.length, 3);
+  const refreshedMenu = createdMenus[2];
+  assert.ok(refreshedMenu.items.some((i) => i.label === 'Open Manager Review Sidebar'));
+  assert.ok(refreshedMenu.subMenus.some((s) => s.title === 'Admin & Setup'));
+  assert.ok(alerts[0].includes('ext.evaluator@gmail.com'));
+});
