@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    body { font-family: Arial, sans-serif; margin: 14px; color: #202124; font-size: 13px; }
+    h2 { margin: 0 0 8px 0; color: #1F3A5F; font-size: 16px; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 10px; font-size: 11px; font-weight: bold; }
+    .badge-demo { background: #E8F0FE; color: #1967D2; }
+    .badge-live { background: #E6F4EA; color: #137333; }
+    .badge-overdue { background: #FDECEA; color: #B3261E; }
+    .badge-pending { background: #FFF8E1; color: #8A5A00; }
+    .badge-rejected { background: #FCE8E6; color: #C5221F; }
+    label { display: block; font-weight: bold; margin: 10px 0 4px 0; }
+    select, input[type="text"], input[type="file"] { width: 100%; box-sizing: border-box; padding: 7px; border: 1px solid #DADCE0; border-radius: 4px; }
+    .card { border: 1px solid #DADCE0; border-radius: 6px; padding: 10px; margin-top: 10px; background: #FAFAFA; }
+    .meta { color: #5F6368; font-size: 12px; margin: 4px 0; }
+    .code-box { background: #E8EEF5; border: 1px dashed #1F3A5F; padding: 6px 8px; font-family: monospace; font-size: 14px; font-weight: bold; margin: 6px 0; }
+    button { margin-top: 8px; width: 100%; padding: 8px; border: none; border-radius: 4px; background: #1F3A5F; color: #FFF; font-weight: bold; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .msg { margin-top: 10px; padding: 8px; border-radius: 4px; display: none; }
+    .msg-ok { background: #E6F4EA; color: #137333; display: block; }
+    .msg-err { background: #FDECEA; color: #B3261E; display: block; }
+  </style>
+</head>
+<body>
+  <h2>Employee Action Center <span id="modeBadge" class="badge">...</span></h2>
+
+  <label for="empFilter">Employee</label>
+  <select id="empFilter" onchange="loadData()">
+    <option value="ALL">ALL</option>
+  </select>
+
+  <div id="statusMsg" class="msg"></div>
+  <div id="taskList" style="margin-top: 10px;">Loading...</div>
+
+  <script>
+    function showMsg(text, isErr) {
+      var el = document.getElementById('statusMsg');
+      el.className = 'msg ' + (isErr ? 'msg-err' : 'msg-ok');
+      el.textContent = text;
+    }
+
+    function handleLoadError(err) {
+      var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
+      showMsg('Error loading employee tasks: ' + msg, true);
+      document.getElementById('taskList').innerHTML = '<p class="meta" style="color:#B3261E;">Unable to load tasks.</p>';
+    }
+
+    function loadData() {
+      var emp = document.getElementById('empFilter').value || 'ALL';
+      google.script.run
+        .withSuccessHandler(renderData)
+        .withFailureHandler(handleLoadError)
+        .getEmployeeSidebarData(emp);
+    }
+
+    function renderData(data) {
+      try {
+        if (!data || typeof data !== 'object') {
+          throw new Error('Server returned empty or non-serializable data.');
+        }
+        var badge = document.getElementById('modeBadge');
+        badge.textContent = data.isDemo ? 'DEMO' : 'LIVE';
+        badge.className = 'badge ' + (data.isDemo ? 'badge-demo' : 'badge-live');
+
+        var sel = document.getElementById('empFilter');
+        var current = sel.value || 'ALL';
+        sel.innerHTML = '<option value="ALL">ALL</option>';
+        (data.employees || []).forEach(function(e) {
+          var opt = document.createElement('option');
+          opt.value = e;
+          opt.textContent = e;
+          if (e === current) opt.selected = true;
+          sel.appendChild(opt);
+        });
+
+        var container = document.getElementById('taskList');
+        if (!data.cycles || data.cycles.length === 0) {
+          container.innerHTML = '<p class="meta">No pending or overdue tasks.</p>';
+          return;
+        }
+
+        container.innerHTML = '';
+        data.cycles.forEach(function(c) {
+          var card = document.createElement('div');
+          card.className = 'card';
+          var statusCls = c.status === 'OVERDUE' ? 'badge-overdue' : (c.status === 'EVIDENCE_REJECTED' ? 'badge-rejected' : 'badge-pending');
+
+          var html = '<div><strong>' + escapeHtml(c.taskName) + '</strong> <span class="badge ' + statusCls + '">' + escapeHtml(c.status) + '</span></div>' +
+            '<div class="meta">Cycle: ' + escapeHtml(c.cycleId) + ' | Owner: ' + escapeHtml(c.assignedTo) + ' | Due: ' + escapeHtml(c.dueDate) + '</div>';
+
+          if (c.reviewNotes) {
+            html += '<div class="meta" style="color:#B3261E;">Manager Note: ' + escapeHtml(c.reviewNotes) + '</div>';
+          }
+
+          if (c.proofType === 'TICKET_ID') {
+            html += '<label>Ticket ID</label>' +
+              '<input type="text" id="tkt_' + escapeHtml(c.cycleId) + '" placeholder="e.g. TKT-1042">' +
+              '<button onclick="submitTicket(\'' + escapeHtml(c.cycleId) + '\')">Submit Ticket Completion</button>';
+          } else if (c.proofType === 'SELF_CONFIRMATION') {
+            html += '<div class="meta">Confirm that you shared today\'s operational update in WhatsApp.</div>' +
+              '<button onclick="submitSelf(\'' + escapeHtml(c.cycleId) + '\')">Confirm Daily Update Sent</button>';
+          } else if (c.proofType === 'EVIDENCE_REQUIRED') {
+            html += '<div class="meta">Include this verification code in your WhatsApp update, then upload the screenshot:</div>' +
+              '<div class="code-box">' + escapeHtml(c.verificationCode) + '</div>' +
+              '<input type="file" id="file_' + escapeHtml(c.cycleId) + '" accept="image/png,image/jpeg,image/webp,application/pdf">' +
+              '<button onclick="submitEvidence(\'' + escapeHtml(c.cycleId) + '\')">Upload Screenshot Evidence</button>';
+          }
+
+          card.innerHTML = html;
+          container.appendChild(card);
+        });
+      } catch (err) {
+        handleLoadError(err);
+      }
+    }
+
+    function submitTicket(cycleId) {
+      var val = document.getElementById('tkt_' + cycleId).value;
+      google.script.run
+        .withSuccessHandler(function(res) {
+          showMsg('Completed ' + res.cycleId + ' with Ticket ' + res.ticketId, false);
+          loadData();
+        })
+        .withFailureHandler(function(e) { showMsg(e.message || e, true); })
+        .submitTicketCompletion(cycleId, val);
+    }
+
+    function submitSelf(cycleId) {
+      google.script.run
+        .withSuccessHandler(function(res) {
+          showMsg('Daily task confirmed for ' + res.cycleId, false);
+          loadData();
+        })
+        .withFailureHandler(function(e) { showMsg(e.message || e, true); })
+        .submitDailySelfConfirmation(cycleId);
+    }
+
+    function submitEvidence(cycleId) {
+      var input = document.getElementById('file_' + cycleId);
+      if (!input.files || !input.files[0]) {
+        showMsg('Please select a screenshot file first.', true);
+        return;
+      }
+      var file = input.files[0];
+      var reader = new FileReader();
+      reader.onload = function(evt) {
+        var dataUrl = evt.target.result || '';
+        var base64 = dataUrl.split(',')[1] || '';
+        google.script.run
+          .withSuccessHandler(function(res) {
+            showMsg('Evidence uploaded for ' + res.cycleId + '. Status: ' + res.status, false);
+            loadData();
+          })
+          .withFailureHandler(function(e) { showMsg(e.message || e, true); })
+          .submitEvidenceCompletion({
+            cycleId: cycleId,
+            fileName: file.name,
+            mimeType: file.type || 'image/png',
+            base64Data: base64
+          });
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/[&<>"']/g, function(m) {
+        return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m];
+      });
+    }
+
+    loadData();
+  </script>
+</body>
+</html>

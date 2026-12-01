@@ -1,0 +1,290 @@
+/**
+ * AlloOps — Manager Dashboard Builder & Overdue Acknowledgement Service
+ */
+
+var MGR_QUEUE_HEADERS = [
+  'Cycle_ID',
+  'Task_Name',
+  'Assigned_To',
+  'Due_Date',
+  'Status',
+  'Evidence_URL',
+  'Evidence_Review_Status',
+  'Manager_Alert_Sent',
+  'Manager_Ack_Status',
+  'Manager_Ack_At',
+  'Manager_Comments',
+  'Corrective_Action',
+  'Leadership_Escalated',
+  'Escalation_Reason'
+];
+
+/**
+ * Public sidebar/UI entry point: records manager acknowledgement using Google Session identity.
+ * Never marks the underlying employee task as completed.
+ */
+function acknowledgeOverdueCycle(cycleId, comments, correctiveAction) {
+  return withScriptLock(function () {
+    return acknowledgeOverdueCycleInternal_(cycleId, comments, correctiveAction, getCurrentActorEmail(), getSpreadsheet());
+  });
+}
+
+function acknowledgeOverdueCycleInternal_(cycleId, comments, correctiveAction, actorOverride, ssOverride) {
+  var ss = getSpreadsheet(ssOverride);
+  var config = loadConfig(ss);
+  var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+  var cycle = findCycleById_(tcSheet, cycleId);
+  if (!cycle) throw new Error('Cycle not found: ' + cycleId);
+
+  var actor = actorOverride || getCurrentActorEmail();
+  var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
+  assertManagerAuthorized_(ss, cycleId, actor, config);
+
+  var cleanComments = String(comments || '').trim();
+  var cleanAction = String(correctiveAction || '').trim();
+  if (!cleanComments && !cleanAction) {
+    throw new Error('Please enter manager comments or a corrective action to acknowledge.');
+  }
+
+  var nowStr = formatTimestampIST(getNow(config));
+  cycle.Manager_Ack_Status = ACK_STATUS.ACKNOWLEDGED;
+  cycle.Manager_Ack_By = actor;
+  cycle.Manager_Ack_At = nowStr;
+  cycle.Manager_Comments = cleanComments;
+  cycle.Corrective_Action = cleanAction;
+  cycle.Updated_At = nowStr;
+
+  // Explicit safeguard: acknowledgement does NOT mark employee task completed
+  writeSheetRowByIndex(tcSheet, HEADERS.TASK_CYCLES, cycle._rowIndex, cycle);
+
+  appendAuditLog(
+    ss,
+    actor,
+    'MANAGER_ACKNOWLEDGED',
+    'CYCLE',
+    cycleId,
+    {
+      comments: cleanComments,
+      correctiveAction: cleanAction,
+      underlyingStatus: cycle.Status
+    },
+    isDemo,
+    config
+  );
+
+  if (typeof refreshManagerDashboard === 'function') refreshManagerDashboard(ss);
+
+  return {
+    ok: true,
+    cycleId: cycleId,
+    ackStatus: cycle.Manager_Ack_Status,
+    ackAt: cycle.Manager_Ack_At,
+    underlyingStatus: cycle.Status
+  };
+}
+
+/**
+ * Rebuilds the Manager_Dashboard sheet with KPIs, employee-wise summary,
+ * actionable overdue/evidence queue, and upcoming deadlines.
+ */
+function refreshManagerDashboard(ssOverride) {
+  var ss = getSpreadsheet(ssOverride);
+  var sheet = ss.getSheetByName(SHEETS.MANAGER_DASHBOARD);
+  if (!sheet) return;
+
+  var config = loadConfig(ss);
+  var isDemo = String(config.DEMO_MODE).toUpperCase() === 'TRUE';
+  var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+
+  var cycles = readSheetObjects(tcSheet).filter(function (c) {
+    return (String(c.Is_Demo).toUpperCase() === 'TRUE') === isDemo;
+  });
+
+  var counts = {
+    total: cycles.length,
+    pending: 0,
+    overdue: 0,
+    completed: 0,
+    evidenceReview: 0,
+    escalated: 0
+  };
+
+  var byEmployee = {};
+  var queue = [];
+  var upcoming = [];
+
+  cycles.forEach(function (c) {
+    var emp = String(c.Assigned_To || 'Unassigned').trim();
+    if (!byEmployee[emp]) {
+      byEmployee[emp] = { employee: emp, total: 0, pending: 0, overdue: 0, completed: 0, escalated: 0 };
+    }
+    byEmployee[emp].total++;
+
+    if (c.Status === CYCLE_STATUS.PENDING) {
+      counts.pending++;
+      byEmployee[emp].pending++;
+      upcoming.push(c);
+    } else if (c.Status === CYCLE_STATUS.OVERDUE || c.Status === CYCLE_STATUS.EVIDENCE_REJECTED) {
+      counts.overdue++;
+      byEmployee[emp].overdue++;
+      queue.push(c);
+    } else if (c.Status === CYCLE_STATUS.COMPLETED || c.Status === CYCLE_STATUS.EVIDENCE_VERIFIED) {
+      counts.completed++;
+      byEmployee[emp].completed++;
+    } else if (c.Status === CYCLE_STATUS.EVIDENCE_SUBMITTED) {
+      counts.evidenceReview++;
+      queue.push(c);
+    }
+
+    if (String(c.Leadership_Escalated).toUpperCase() === 'TRUE') {
+      counts.escalated++;
+      byEmployee[emp].escalated++;
+    }
+  });
+
+  var lastRow = Math.max(sheet.getLastRow(), 40);
+  sheet.getRange(1, 1, lastRow, MGR_QUEUE_HEADERS.length).clearContent();
+
+  // Title & Mode
+  sheet.getRange('A1').setValue('AlloOps — Centralized Manager Dashboard');
+  sheet.getRange('K1').setValue('Mode: ' + (isDemo ? 'DEMO' : 'LIVE'));
+
+  // KPI Block
+  sheet.getRange('A3:F3').setValues([['Total Cycles', 'Pending', 'Overdue / Rejected', 'Completed / Verified', 'Evidence Pending Review', 'Leadership Escalated']]);
+  sheet.getRange('A4:F4').setValues([[counts.total, counts.pending, counts.overdue, counts.completed, counts.evidenceReview, counts.escalated]]);
+
+  // Employee-wise Summary
+  sheet.getRange('A6').setValue('Employee-Wise Task Status');
+  sheet.getRange('A7:F7').setValues([['Employee', 'Total', 'Pending', 'Overdue', 'Completed', 'Escalated']]);
+  var empRows = Object.keys(byEmployee).sort().map(function (k) {
+    var e = byEmployee[k];
+    return [e.employee, e.total, e.pending, e.overdue, e.completed, e.escalated];
+  });
+  if (empRows.length > 0) {
+    sheet.getRange(8, 1, empRows.length, 6).setValues(empRows);
+  } else {
+    sheet.getRange(8, 1).setValue('No task cycles recorded yet.');
+  }
+
+  // Actionable Queue
+  var queueTitleRow = 8 + Math.max(empRows.length, 1) + 2;
+  sheet.getRange(queueTitleRow, 1).setValue('Overdue, Escalated & Evidence Review Queue (Use AlloOps > Manager Review Sidebar to Acknowledge / Approve)');
+  var queueHeaderRow = queueTitleRow + 1;
+  sheet.getRange(queueHeaderRow, 1, 1, MGR_QUEUE_HEADERS.length).setValues([MGR_QUEUE_HEADERS]);
+
+  if (queue.length > 0) {
+    var qRows = queue.map(function (c) {
+      return [
+        c.Cycle_ID,
+        c.Task_Name,
+        c.Assigned_To,
+        c.Due_Date,
+        c.Status,
+        c.Evidence_URL || '',
+        c.Evidence_Review_Status || '',
+        c.Manager_Alert_Sent || 'FALSE',
+        c.Manager_Ack_Status || ACK_STATUS.NONE,
+        c.Manager_Ack_At || '',
+        c.Manager_Comments || '',
+        c.Corrective_Action || '',
+        c.Leadership_Escalated || 'FALSE',
+        c.Escalation_Reason || ''
+      ];
+    });
+    sheet.getRange(queueHeaderRow + 1, 1, qRows.length, MGR_QUEUE_HEADERS.length).setValues(qRows);
+  } else {
+    sheet.getRange(queueHeaderRow + 1, 1).setValue('No overdue tasks or pending evidence reviews.');
+  }
+
+  // Upcoming Deadlines
+  var upTitleRow = queueHeaderRow + 1 + Math.max(queue.length, 1) + 2;
+  sheet.getRange(upTitleRow, 1).setValue('Upcoming Deadlines');
+  var upHeaderRow = upTitleRow + 1;
+  sheet.getRange(upHeaderRow, 1, 1, 6).setValues([['Cycle_ID', 'Task_Name', 'Assigned_To', 'Due_Date', 'Due_Timestamp', 'Proof_Type']]);
+  if (upcoming.length > 0) {
+    upcoming.sort(function (a, b) { return String(a.Due_Date).localeCompare(String(b.Due_Date)); });
+    var upRows = upcoming.slice(0, 20).map(function (c) {
+      return [c.Cycle_ID, c.Task_Name, c.Assigned_To, c.Due_Date, c.Due_Timestamp, c.Proof_Type];
+    });
+    sheet.getRange(upHeaderRow + 1, 1, upRows.length, 6).setValues(upRows);
+  }
+
+  formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, upTitleRow, upHeaderRow);
+}
+
+function formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, upTitleRow, upHeaderRow) {
+  try {
+    sheet.getRange('A1:N1').setBackground(COLORS.HEADER_BG).setFontColor(COLORS.HEADER_FG).setFontWeight('bold').setFontSize(13);
+    sheet.getRange('A3:F3').setBackground(COLORS.SUBHEADER_BG).setFontWeight('bold');
+    sheet.getRange('A4:F4').setFontWeight('bold').setFontSize(12);
+    sheet.getRange('A6').setFontWeight('bold').setFontSize(11);
+    sheet.getRange('A7:F7').setBackground(COLORS.HEADER_BG).setFontColor(COLORS.HEADER_FG).setFontWeight('bold');
+    sheet.getRange(queueTitleRow, 1).setFontWeight('bold').setFontSize(11);
+    sheet.getRange(queueHeaderRow, 1, 1, MGR_QUEUE_HEADERS.length).setBackground(COLORS.HEADER_BG).setFontColor(COLORS.HEADER_FG).setFontWeight('bold');
+    sheet.getRange(upTitleRow, 1).setFontWeight('bold').setFontSize(11);
+    sheet.getRange(upHeaderRow, 1, 1, 6).setBackground(COLORS.SUBHEADER_BG).setFontWeight('bold');
+  } catch (e) {}
+}
+
+/**
+ * Returns data payload for the Manager Review Sidebar.
+ */
+function getManagerSidebarData() {
+  var ss = getSpreadsheet();
+  var config = loadConfig(ss);
+  var isDemo = String(config.DEMO_MODE).toUpperCase() === 'TRUE';
+  var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+
+  var cycles = readSheetObjects(tcSheet).filter(function (c) {
+    return (String(c.Is_Demo).toUpperCase() === 'TRUE') === isDemo;
+  });
+
+  var overdueQueue = cycles.filter(function (c) {
+    return c.Status === CYCLE_STATUS.OVERDUE || c.Status === CYCLE_STATUS.EVIDENCE_REJECTED || String(c.Leadership_Escalated).toUpperCase() === 'TRUE';
+  });
+
+  var evidenceQueue = cycles.filter(function (c) {
+    return c.Status === CYCLE_STATUS.EVIDENCE_SUBMITTED;
+  });
+
+  return {
+    isDemo: !!isDemo,
+    overdueQueue: overdueQueue.map(function (c) {
+      return {
+        cycleId: String(c.Cycle_ID || ''),
+        taskName: String(c.Task_Name || ''),
+        assignedTo: String(c.Assigned_To || ''),
+        dueDate: normalizeDateString(c.Due_Date),
+        status: String(c.Status || ''),
+        ackStatus: String(c.Manager_Ack_Status || ACK_STATUS.NONE),
+        escalated: String(c.Leadership_Escalated).toUpperCase() === 'TRUE',
+        comments: String(c.Manager_Comments || ''),
+        correctiveAction: String(c.Corrective_Action || '')
+      };
+    }),
+    evidenceQueue: evidenceQueue.map(function (c) {
+      var compAt = (c.Completed_At instanceof Date && !isNaN(c.Completed_At.getTime()))
+        ? formatTimestampIST(c.Completed_At)
+        : String(c.Completed_At || '');
+      return {
+        cycleId: String(c.Cycle_ID || ''),
+        taskName: String(c.Task_Name || ''),
+        assignedTo: String(c.Assigned_To || ''),
+        dueDate: normalizeDateString(c.Due_Date),
+        verificationCode: String(c.Verification_Code || ''),
+        evidenceUrl: String(c.Evidence_URL || ''),
+        completedAt: compAt
+      };
+    })
+  };
+}
+
+if (typeof module !== 'undefined') {
+  module.exports = {
+    MGR_QUEUE_HEADERS: MGR_QUEUE_HEADERS,
+    acknowledgeOverdueCycle: acknowledgeOverdueCycle,
+    acknowledgeOverdueCycleInternal_: acknowledgeOverdueCycleInternal_,
+    refreshManagerDashboard: refreshManagerDashboard,
+    getManagerSidebarData: getManagerSidebarData
+  };
+}

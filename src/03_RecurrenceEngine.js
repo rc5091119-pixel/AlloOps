@@ -1,0 +1,504 @@
+/**
+ * AlloOps — Recurring Task Engine & Cycle Generator
+ */
+
+/**
+ * Calculates the next due date (YYYY-MM-DD) from a reference date string.
+ * Always lands on a configured working day (skips weekends and holidays).
+ */
+function calculateNextDueDate(task, referenceDateStr, config) {
+  var recType = String(task.Recurrence_Type || RECURRENCE_TYPE.INTERVAL_DAYS).trim().toUpperCase();
+  var days = parseInt(task.Recurrence_Days, 10);
+  if (isNaN(days) || days < 1) days = 1;
+
+  if (!referenceDateStr) {
+    var todayStr = formatDateIST(getNow(config));
+    return getSameOrNextWorkingDay(todayStr, config);
+  }
+
+  if (recType === RECURRENCE_TYPE.WORKING_DAILY) {
+    return getNextWorkingDay(referenceDateStr, config);
+  }
+
+  var rawNext = addDaysIST(referenceDateStr, days);
+  return getSameOrNextWorkingDay(rawNext, config);
+}
+
+/**
+ * Returns true if a cycle status is considered terminal/satisfied for advancing recurrence.
+ */
+function isCycleSatisfiedForRecurrence(status) {
+  return (
+    status === CYCLE_STATUS.COMPLETED ||
+    status === CYCLE_STATUS.EVIDENCE_VERIFIED ||
+    status === CYCLE_STATUS.EVIDENCE_SUBMITTED
+  );
+}
+
+/**
+ * Returns true if a cycle is still open / actionable by the employee.
+ */
+function isCycleOpenForEmployee(status) {
+  return (
+    status === CYCLE_STATUS.PENDING ||
+    status === CYCLE_STATUS.OVERDUE ||
+    status === CYCLE_STATUS.EVIDENCE_REJECTED
+  );
+}
+
+/**
+ * Builds a new cycle object with deterministic Cycle_ID and Verification_Code.
+ */
+function buildCycleObject(task, dueDateStr, config, isDemo) {
+  var cleanDueDate = normalizeDateString(dueDateStr);
+  var rawTime = (task.Deadline_Time !== undefined && task.Deadline_Time !== null && task.Deadline_Time !== '')
+    ? task.Deadline_Time
+    : (config.TASK_DEADLINE_TIME || '17:00');
+  var deadlineTime = normalizeTimeString(rawTime, '17:00');
+  var dueDt = parseDateTimeIST(cleanDueDate, deadlineTime);
+  var nowStr = formatTimestampIST(getNow(config));
+  var periodKey = cleanDueDate;
+  var cycleId = generateDeterministicCycleId(task.Task_ID, periodKey, isDemo);
+  var proofType = String(task.Proof_Type || PROOF_TYPE.TICKET_ID).trim().toUpperCase();
+  var verificationCode = proofType === PROOF_TYPE.EVIDENCE_REQUIRED
+    ? generateVerificationCode(cycleId)
+    : '';
+
+  return {
+    Cycle_ID: cycleId,
+    Task_ID: task.Task_ID,
+    Task_Name: task.Task_Name,
+    Assigned_To: task.Assigned_To,
+    Employee_Email: task.Employee_Email,
+    Period_Key: periodKey,
+    Due_Date: cleanDueDate,
+    Due_Timestamp: formatTimestampIST(dueDt),
+    Status: CYCLE_STATUS.PENDING,
+    Proof_Type: proofType,
+    Verification_Code: verificationCode,
+    Ticket_ID: '',
+    Completion_Method: '',
+    Completed_At: '',
+    Completed_By: '',
+    Evidence_File_ID: '',
+    Evidence_URL: '',
+    Evidence_Review_Status: proofType === PROOF_TYPE.EVIDENCE_REQUIRED ? EVIDENCE_REVIEW_STATUS.NONE : '',
+    Evidence_Reviewed_By: '',
+    Evidence_Reviewed_At: '',
+    Evidence_Review_Notes: '',
+    Manager_Alert_Sent: 'FALSE',
+    Manager_Alert_Sent_At: '',
+    Manager_Ack_Status: ACK_STATUS.NONE,
+    Manager_Ack_By: '',
+    Manager_Ack_At: '',
+    Manager_Comments: '',
+    Corrective_Action: '',
+    Leadership_Escalated: 'FALSE',
+    Leadership_Escalated_At: '',
+    Escalation_Reason: '',
+    Is_Demo: isDemo ? 'TRUE' : 'FALSE',
+    Created_At: nowStr,
+    Updated_At: nowStr
+  };
+}
+
+/**
+ * Generates initial or next recurring cycles for all active tasks in Task_Master.
+ * Idempotent: never creates duplicate Cycle_IDs.
+ */
+function generateCyclesForAllTasks(options) {
+  return withScriptLock(function () {
+    return generateCyclesForAllTasksInternal_(getSpreadsheet(), options);
+  });
+}
+
+function generateCyclesForAllTasksInternal_(ss, options) {
+  var config = loadConfig(ss);
+  var opts = options || {};
+  var isDemo = opts.isDemo !== undefined ? !!opts.isDemo : (String(config.DEMO_MODE).toUpperCase() === 'TRUE');
+  var now = getNow(config);
+  var todayStr = formatDateIST(now);
+
+    var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
+    var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+    if (!tmSheet || !tcSheet) {
+      throw new Error('Required sheets missing. Run setupSystem() first.');
+    }
+
+    var tasks = readSheetObjects(tmSheet).filter(function (t) {
+      return t.Active === true || String(t.Active).toUpperCase() === 'TRUE';
+    });
+
+    var allCycles = readSheetObjects(tcSheet);
+    var existingById = {};
+    var cyclesByTask = {};
+
+    allCycles.forEach(function (c) {
+      var cid = String(c.Cycle_ID || '').trim();
+      if (cid) existingById[cid] = c;
+      var cIsDemo = String(c.Is_Demo).toUpperCase() === 'TRUE';
+      if (cIsDemo === isDemo) {
+        if (!cyclesByTask[c.Task_ID]) cyclesByTask[c.Task_ID] = [];
+        cyclesByTask[c.Task_ID].push(c);
+      }
+    });
+
+    var created = [];
+
+    tasks.forEach(function (task) {
+      var taskCycles = (cyclesByTask[task.Task_ID] || []).slice().sort(function (a, b) {
+        return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date));
+      });
+
+      var nextDueDate = null;
+
+      if (taskCycles.length === 0) {
+        // Initial cycle
+        nextDueDate = calculateNextDueDate(task, null, config);
+      } else {
+        var latest = taskCycles[taskCycles.length - 1];
+        var latestDueDate = normalizeDateString(latest.Due_Date);
+        var recMode = String(task.Recurrence_Mode || RECURRENCE_MODE.FIXED_SCHEDULE).trim().toUpperCase();
+
+        if (isCycleSatisfiedForRecurrence(latest.Status)) {
+          if (recMode === RECURRENCE_MODE.COMPLETION_BASED) {
+            var compDateStr = latest.Completed_At ? formatDateIST(new Date(latest.Completed_At)) : todayStr;
+            nextDueDate = calculateNextDueDate(task, compDateStr, config);
+          } else {
+            // FIXED_SCHEDULE: advance from previous Due_Date; if completed very late, step forward to >= todayStr
+            var candidate = calculateNextDueDate(task, latestDueDate, config);
+            var guard = 0;
+            while (candidate < todayStr && guard < 100) {
+              candidate = calculateNextDueDate(task, candidate, config);
+              guard++;
+            }
+            nextDueDate = candidate;
+          }
+        } else {
+          // Latest cycle is still open (PENDING / OVERDUE / EVIDENCE_REJECTED)
+          if (recMode === RECURRENCE_MODE.FIXED_SCHEDULE) {
+            var candidateOpen = calculateNextDueDate(task, latestDueDate, config);
+            // Only generate next cycle if its due date has arrived (<= todayStr)
+            if (candidateOpen <= todayStr) {
+              nextDueDate = candidateOpen;
+            }
+          }
+        }
+      }
+
+      if (nextDueDate) {
+        var candidateId = generateDeterministicCycleId(task.Task_ID, nextDueDate, isDemo);
+        if (!existingById[candidateId]) {
+          var newCycle = buildCycleObject(task, nextDueDate, config, isDemo);
+          appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, newCycle);
+          existingById[candidateId] = newCycle;
+          created.push(newCycle);
+
+          appendAuditLog(
+            ss,
+            'SYSTEM_RECURRENCE',
+            'CYCLE_CREATED',
+            'CYCLE',
+            newCycle.Cycle_ID,
+            { taskId: task.Task_ID, dueDate: nextDueDate, proofType: newCycle.Proof_Type },
+            isDemo,
+            config
+          );
+        }
+      }
+    });
+
+  return {
+    ok: true,
+    createdCount: created.length,
+    createdCycles: created
+  };
+}
+
+/**
+ * Ensures the next cycle is prepared immediately after a specific cycle is completed.
+ * Assumes caller already holds the script lock.
+ */
+function ensureNextCycleForTask_(ss, taskId, completedCycle, config) {
+  var isDemo = String(completedCycle.Is_Demo).toUpperCase() === 'TRUE';
+  return generateCyclesForAllTasksInternal_(ss, { isDemo: isDemo });
+}
+
+/**
+ * Safely synchronizes Assigned_To and Employee_Email from Task_Master to eligible
+ * open cycles (PENDING, OVERDUE, EVIDENCE_REJECTED that are not yet Leadership_Escalated).
+ * Preserves COMPLETED, EVIDENCE_VERIFIED, EVIDENCE_SUBMITTED, and already-escalated cycles.
+ */
+function syncEmployeeAssignments(taskIdFilter) {
+  return withScriptLock(function () {
+    return syncEmployeeAssignmentsInternal_(getCurrentActorEmail(), getSpreadsheet(), taskIdFilter);
+  });
+}
+
+function syncEmployeeAssignmentsInternal_(actorOverride, ssOverride, taskIdFilter) {
+  var ss = getSpreadsheet(ssOverride);
+  var config = loadConfig(ss);
+  var actor = actorOverride || getCurrentActorEmail();
+
+  // Restrict reassignment to authorized administrators (Manager / Leadership)
+  if (typeof assertManagerAuthorized_ === 'function') {
+    assertManagerAuthorized_(ss, taskIdFilter || 'TASK_MASTER', actor, config);
+  }
+
+    var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
+    var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+    if (!tmSheet || !tcSheet) {
+      throw new Error('Required sheets missing. Run setupSystem() first.');
+    }
+
+    var tasks = readSheetObjects(tmSheet);
+    var taskMap = {};
+    tasks.forEach(function (t) {
+      if (t.Task_ID) taskMap[String(t.Task_ID).trim()] = t;
+    });
+
+    var cycles = readSheetObjects(tcSheet);
+    var nowStr = formatTimestampIST(getNow(config));
+    var syncedCycleIds = [];
+    var skippedCycleIds = [];
+    var invalidTasks = {};
+
+    cycles.forEach(function (cycle) {
+      var taskId = String(cycle.Task_ID || '').trim();
+      if (taskIdFilter && taskId !== String(taskIdFilter).trim()) return;
+
+      var task = taskMap[taskId];
+      if (!task) return;
+
+      var newName = String(task.Assigned_To || '').trim();
+      var newEmail = String(task.Employee_Email || '').trim();
+      var oldName = String(cycle.Assigned_To || '').trim();
+      var oldEmail = String(cycle.Employee_Email || '').trim();
+
+      if (newName === oldName && newEmail === oldEmail) {
+        return;
+      }
+
+      var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
+
+      if (!isValidEmail(newEmail)) {
+        if (!invalidTasks[taskId]) {
+          invalidTasks[taskId] = true;
+          appendAuditLog(
+            ss,
+            actor,
+            'INVALID_ASSIGNMENT_EMAIL',
+            'TASK',
+            taskId,
+            { invalidEmail: newEmail },
+            isDemo,
+            config
+          );
+        }
+        return;
+      }
+
+      // Preserve completed cycles and their historical ownership
+      if (cycle.Status === CYCLE_STATUS.COMPLETED || cycle.Status === CYCLE_STATUS.EVIDENCE_VERIFIED) {
+        skippedCycleIds.push(cycle.Cycle_ID);
+        return;
+      }
+
+      // Preserve submitted evidence mid-review
+      if (cycle.Status === CYCLE_STATUS.EVIDENCE_SUBMITTED) {
+        skippedCycleIds.push(cycle.Cycle_ID);
+        appendAuditLog(
+          ss,
+          actor,
+          'CYCLE_ASSIGNMENT_SKIPPED',
+          'CYCLE',
+          cycle.Cycle_ID,
+          { reason: 'EVIDENCE_SUBMITTED_PRESERVED', oldEmail: oldEmail, requestedEmail: newEmail },
+          isDemo,
+          config
+        );
+        return;
+      }
+
+      // Preserve already-escalated cycles
+      if (String(cycle.Leadership_Escalated).toUpperCase() === 'TRUE') {
+        skippedCycleIds.push(cycle.Cycle_ID);
+        appendAuditLog(
+          ss,
+          actor,
+          'CYCLE_ASSIGNMENT_SKIPPED',
+          'CYCLE',
+          cycle.Cycle_ID,
+          { reason: 'ALREADY_ESCALATED_PRESERVED', oldEmail: oldEmail, requestedEmail: newEmail },
+          isDemo,
+          config
+        );
+        return;
+      }
+
+      // Eligible open cycles: PENDING, OVERDUE, EVIDENCE_REJECTED
+      if (isCycleOpenForEmployee(cycle.Status)) {
+        cycle.Assigned_To = newName;
+        cycle.Employee_Email = newEmail;
+        cycle.Updated_At = nowStr;
+        writeSheetRowByIndex(tcSheet, HEADERS.TASK_CYCLES, cycle._rowIndex, cycle);
+        syncedCycleIds.push(cycle.Cycle_ID);
+
+        appendAuditLog(
+          ss,
+          actor,
+          'CYCLE_ASSIGNMENT_SYNCED',
+          'CYCLE',
+          cycle.Cycle_ID,
+          {
+            taskId: taskId,
+            cycleStatus: cycle.Status,
+            oldAssignedTo: oldName,
+            newAssignedTo: newName,
+            oldEmail: oldEmail,
+            newEmail: newEmail
+          },
+          isDemo,
+          config
+        );
+      }
+    });
+
+    if (typeof refreshEmployeeDashboard === 'function') refreshEmployeeDashboard(ss);
+    if (typeof refreshManagerDashboard === 'function') refreshManagerDashboard(ss);
+
+  return {
+    ok: true,
+    syncedCount: syncedCycleIds.length,
+    skippedCount: skippedCycleIds.length,
+    syncedCycleIds: syncedCycleIds,
+    skippedCycleIds: skippedCycleIds
+  };
+}
+
+/**
+ * Inspects existing Task_Cycles for Due_Timestamp mismatches (e.g. midnight 00:00 instead of 17:00 IST)
+ * and optionally repairs ONLY eligible PENDING cycles (never completed, evidence, or alerted/escalated cycles).
+ */
+function inspectAndRepairDeadlines(applyChanges) {
+  return withScriptLock(function () {
+    return inspectAndRepairDeadlinesInternal_(!!applyChanges, getCurrentActorEmail(), getSpreadsheet());
+  });
+}
+
+function inspectAndRepairDeadlinesInternal_(applyChanges, actorOverride, ssOverride) {
+  var ss = getSpreadsheet(ssOverride);
+  var config = loadConfig(ss);
+  var actor = actorOverride || getCurrentActorEmail();
+
+  if (typeof assertManagerAuthorized_ === 'function') {
+    assertManagerAuthorized_(ss, 'DEADLINE_REPAIR', actor, config);
+  }
+
+  var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
+  var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+  if (!tmSheet || !tcSheet) {
+    throw new Error('Required sheets missing. Run setupSystem() first.');
+  }
+
+  var taskMap = {};
+  readSheetObjects(tmSheet).forEach(function (t) {
+    if (t.Task_ID) taskMap[String(t.Task_ID).trim()] = t;
+  });
+
+  var cycles = readSheetObjects(tcSheet);
+  var nowStr = formatTimestampIST(getNow(config));
+  var eligible = [];
+  var skipped = [];
+  var repairedCount = 0;
+
+  cycles.forEach(function (c) {
+    var task = taskMap[String(c.Task_ID || '').trim()] || {};
+    var cleanDueDate = normalizeDateString(c.Due_Date);
+    if (!cleanDueDate) return;
+
+    var rawTime = (task.Deadline_Time !== undefined && task.Deadline_Time !== null && task.Deadline_Time !== '')
+      ? task.Deadline_Time
+      : (config.TASK_DEADLINE_TIME || '17:00');
+    var expectedTime = normalizeTimeString(rawTime, '17:00');
+    var expectedTs = formatTimestampIST(parseDateTimeIST(cleanDueDate, expectedTime));
+
+    var currentTs = '';
+    if (c.Due_Timestamp instanceof Date && !isNaN(c.Due_Timestamp.getTime())) {
+      currentTs = formatTimestampIST(c.Due_Timestamp);
+    } else {
+      currentTs = String(c.Due_Timestamp || '').trim();
+    }
+
+    if (currentTs === expectedTs) return;
+
+    var isAlerted = String(c.Manager_Alert_Sent).toUpperCase() === 'TRUE';
+    var isEscalated = String(c.Leadership_Escalated).toUpperCase() === 'TRUE';
+    var isEligible = (c.Status === CYCLE_STATUS.PENDING) && !isAlerted && !isEscalated;
+
+    var entry = {
+      cycleId: c.Cycle_ID,
+      status: c.Status,
+      currentDueTimestamp: currentTs,
+      expectedDueTimestamp: expectedTs,
+      eligible: isEligible,
+      reason: isEligible ? 'ELIGIBLE_PENDING' : ('PRESERVED_' + c.Status + (isAlerted ? '_ALERTED' : '') + (isEscalated ? '_ESCALATED' : ''))
+    };
+
+    if (isEligible) {
+      eligible.push(entry);
+      if (applyChanges) {
+        c.Due_Date = cleanDueDate;
+        c.Due_Timestamp = expectedTs;
+        c.Updated_At = nowStr;
+        writeSheetRowByIndex(tcSheet, HEADERS.TASK_CYCLES, c._rowIndex, c);
+        repairedCount++;
+
+        appendAuditLog(
+          ss,
+          actor,
+          'DEADLINE_REPAIRED',
+          'CYCLE',
+          c.Cycle_ID,
+          { oldDueTimestamp: currentTs, newDueTimestamp: expectedTs },
+          String(c.Is_Demo).toUpperCase() === 'TRUE',
+          config
+        );
+      }
+    } else {
+      skipped.push(entry);
+    }
+  });
+
+  if (applyChanges && repairedCount > 0) {
+    if (typeof refreshEmployeeDashboard === 'function') refreshEmployeeDashboard(ss);
+    if (typeof refreshManagerDashboard === 'function') refreshManagerDashboard(ss);
+  }
+
+  return {
+    ok: true,
+    dryRun: !applyChanges,
+    totalMismatches: eligible.length + skipped.length,
+    eligibleCount: eligible.length,
+    skippedCount: skipped.length,
+    repairedCount: repairedCount,
+    eligible: eligible,
+    skipped: skipped
+  };
+}
+
+if (typeof module !== 'undefined') {
+  module.exports = {
+    calculateNextDueDate: calculateNextDueDate,
+    isCycleSatisfiedForRecurrence: isCycleSatisfiedForRecurrence,
+    isCycleOpenForEmployee: isCycleOpenForEmployee,
+    buildCycleObject: buildCycleObject,
+    generateCyclesForAllTasks: generateCyclesForAllTasks,
+    generateCyclesForAllTasksInternal_: generateCyclesForAllTasksInternal_,
+    ensureNextCycleForTask_: ensureNextCycleForTask_,
+    syncEmployeeAssignments: syncEmployeeAssignments,
+    syncEmployeeAssignmentsInternal_: syncEmployeeAssignmentsInternal_,
+    inspectAndRepairDeadlines: inspectAndRepairDeadlines,
+    inspectAndRepairDeadlinesInternal_: inspectAndRepairDeadlinesInternal_
+  };
+}

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    body { font-family: Arial, sans-serif; margin: 14px; color: #202124; font-size: 13px; }
+    h2 { margin: 0 0 8px 0; color: #1F3A5F; font-size: 16px; }
+    h3 { margin: 14px 0 6px 0; color: #1F3A5F; font-size: 14px; border-bottom: 1px solid #DADCE0; padding-bottom: 4px; }
+    .badge { display: inline-block; padding: 2px 7px; border-radius: 10px; font-size: 11px; font-weight: bold; }
+    .badge-overdue { background: #FDECEA; color: #B3261E; }
+    .badge-ack { background: #E6F4EA; color: #137333; }
+    .badge-esc { background: #F3E5F5; color: #7B1FA2; }
+    .card { border: 1px solid #DADCE0; border-radius: 6px; padding: 10px; margin-top: 8px; background: #FAFAFA; }
+    .meta { color: #5F6368; font-size: 12px; margin: 4px 0; }
+    input[type="text"], textarea { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #DADCE0; border-radius: 4px; margin-top: 4px; }
+    .btn-row { display: flex; gap: 6px; margin-top: 8px; }
+    button { flex: 1; padding: 7px; border: none; border-radius: 4px; background: #1F3A5F; color: #FFF; font-weight: bold; cursor: pointer; }
+    button.approve { background: #137333; }
+    button.reject { background: #B3261E; }
+    .msg { margin-top: 10px; padding: 8px; border-radius: 4px; display: none; }
+    .msg-ok { background: #E6F4EA; color: #137333; display: block; }
+    .msg-err { background: #FDECEA; color: #B3261E; display: block; }
+  </style>
+</head>
+<body>
+  <h2>Manager Review &amp; Acknowledgement</h2>
+  <div id="statusMsg" class="msg"></div>
+
+  <h3>Overdue &amp; Escalated Tasks</h3>
+  <div id="overdueList">Loading...</div>
+
+  <h3>Evidence Pending Review</h3>
+  <div id="evidenceList">Loading...</div>
+
+  <script>
+    function showMsg(text, isErr) {
+      var el = document.getElementById('statusMsg');
+      el.className = 'msg ' + (isErr ? 'msg-err' : 'msg-ok');
+      el.textContent = text;
+    }
+
+    function handleLoadError(err) {
+      var msg = (err && err.message) ? err.message : String(err || 'Unknown error');
+      showMsg('Error loading manager data: ' + msg, true);
+      document.getElementById('overdueList').innerHTML = '<p class="meta" style="color:#B3261E;">Unable to load overdue tasks.</p>';
+      document.getElementById('evidenceList').innerHTML = '<p class="meta" style="color:#B3261E;">Unable to load evidence queue.</p>';
+    }
+
+    function loadData() {
+      google.script.run
+        .withSuccessHandler(renderData)
+        .withFailureHandler(handleLoadError)
+        .getManagerSidebarData();
+    }
+
+    function renderData(data) {
+      try {
+        if (!data || typeof data !== 'object') {
+          throw new Error('Server returned empty or non-serializable data.');
+        }
+        var oDiv = document.getElementById('overdueList');
+        if (!data.overdueQueue || data.overdueQueue.length === 0) {
+          oDiv.innerHTML = '<p class="meta">No overdue or escalated items.</p>';
+        } else {
+          oDiv.innerHTML = '';
+          data.overdueQueue.forEach(function(c) {
+            var card = document.createElement('div');
+            card.className = 'card';
+            card.innerHTML =
+              '<div><strong>' + esc(c.taskName) + '</strong> <span class="badge badge-overdue">' + esc(c.status) + '</span> ' +
+              (c.ackStatus === 'ACKNOWLEDGED' ? '<span class="badge badge-ack">ACK</span> ' : '') +
+              (c.escalated ? '<span class="badge badge-esc">ESCALATED</span>' : '') + '</div>' +
+              '<div class="meta">Cycle: ' + esc(c.cycleId) + ' | ' + esc(c.assignedTo) + ' | Due: ' + esc(c.dueDate) + '</div>' +
+              '<input type="text" id="cmt_' + esc(c.cycleId) + '" value="' + esc(c.comments) + '" placeholder="Manager comments">' +
+              '<input type="text" id="act_' + esc(c.cycleId) + '" value="' + esc(c.correctiveAction) + '" placeholder="Corrective action">' +
+              '<button onclick="ackCycle(\'' + esc(c.cycleId) + '\')">Acknowledge Issue (Does Not Complete Task)</button>';
+            oDiv.appendChild(card);
+          });
+        }
+
+        var eDiv = document.getElementById('evidenceList');
+        if (!data.evidenceQueue || data.evidenceQueue.length === 0) {
+          eDiv.innerHTML = '<p class="meta">No submitted evidence awaiting review.</p>';
+        } else {
+          eDiv.innerHTML = '';
+          data.evidenceQueue.forEach(function(c) {
+            var card = document.createElement('div');
+            card.className = 'card';
+            card.innerHTML =
+              '<div><strong>' + esc(c.taskName) + '</strong> (' + esc(c.assignedTo) + ')</div>' +
+              '<div class="meta">Cycle: ' + esc(c.cycleId) + ' | Code: <strong>' + esc(c.verificationCode) + '</strong></div>' +
+              '<div class="meta"><a href="' + esc(c.evidenceUrl) + '" target="_blank">View Screenshot in Google Drive</a></div>' +
+              '<input type="text" id="rev_' + esc(c.cycleId) + '" placeholder="Review notes (required if rejecting)">' +
+              '<div class="btn-row">' +
+              '<button class="approve" onclick="reviewEv(\'' + esc(c.cycleId) + '\', \'APPROVE\')">Approve</button>' +
+              '<button class="reject" onclick="reviewEv(\'' + esc(c.cycleId) + '\', \'REJECT\')">Reject</button>' +
+              '</div>';
+            eDiv.appendChild(card);
+          });
+        }
+      } catch (err) {
+        handleLoadError(err);
+      }
+    }
+
+    function ackCycle(cycleId) {
+      var cmt = document.getElementById('cmt_' + cycleId).value;
+      var act = document.getElementById('act_' + cycleId).value;
+      google.script.run
+        .withSuccessHandler(function(res) {
+          showMsg('Acknowledged ' + res.cycleId + ' (Task remains ' + res.underlyingStatus + ').', false);
+          loadData();
+        })
+        .withFailureHandler(function(e) { showMsg(e.message || e, true); })
+        .acknowledgeOverdueCycle(cycleId, cmt, act);
+    }
+
+    function reviewEv(cycleId, decision) {
+      var notes = document.getElementById('rev_' + cycleId).value;
+      google.script.run
+        .withSuccessHandler(function(res) {
+          showMsg('Evidence ' + decision + ' for ' + res.cycleId + ' (' + res.status + ').', false);
+          loadData();
+        })
+        .withFailureHandler(function(e) { showMsg(e.message || e, true); })
+        .reviewEvidence(cycleId, decision, notes);
+    }
+
+    function esc(s) {
+      return String(s || '').replace(/[&<>"']/g, function(m) {
+        return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m];
+      });
+    }
+
+    loadData();
+  </script>
+</body>
+</html>

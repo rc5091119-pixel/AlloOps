@@ -1,0 +1,9 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.clasp.json
+.clasprc.json
+credentials.json
+token.json
+*.log
