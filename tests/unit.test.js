@@ -99,3 +99,19 @@ test('classifyCycleForDashboard distinguishes COMPLETED, EVIDENCE_PENDING, OVERD
   assert.equal(ctx.classifyCycleForDashboard({ Status: 'PENDING', Due_Date: '2026-11-30' }, today), 'DUE_TODAY');
   assert.equal(ctx.classifyCycleForDashboard({ Status: 'PENDING', Due_Date: '2026-12-08' }, today), 'UPCOMING');
 });
+
+test('normalizeBooleanConfigString and parseBooleanConfig handle Booleans and strings without falsy bugs', () => {
+  const { ctx } = createGasContext();
+  assert.equal(ctx.normalizeBooleanConfigString(true), 'TRUE');
+  assert.equal(ctx.normalizeBooleanConfigString(false), 'FALSE');
+  assert.equal(ctx.normalizeBooleanConfigString('true'), 'TRUE');
+  assert.equal(ctx.normalizeBooleanConfigString(' FALSE '), 'FALSE');
+  assert.equal(ctx.normalizeBooleanConfigString(''), null);
+  assert.equal(ctx.normalizeBooleanConfigString('MAYBE'), null);
+
+  assert.equal(ctx.parseBooleanConfig(false, true), false);
+  assert.equal(ctx.parseBooleanConfig('FALSE', true), false);
+  assert.equal(ctx.parseBooleanConfig(true, false), true);
+  assert.equal(ctx.parseBooleanConfig('', true), true);
+  assert.equal(ctx.parseBooleanConfig(undefined, false), false);
+});

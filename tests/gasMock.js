@@ -52,6 +52,18 @@ class MockRange {
   }
   clearDataValidations() {
     if (!this.sheet._checkboxes) this.sheet._checkboxes = {};
+    if (!this.sheet._validations) this.sheet._validations = {};
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        const key = (this.row + r) + ':' + (this.col + c);
+        delete this.sheet._checkboxes[key];
+        delete this.sheet._validations[key];
+      }
+    }
+    return this;
+  }
+  removeCheckboxes() {
+    if (!this.sheet._checkboxes) this.sheet._checkboxes = {};
     for (let r = 0; r < this.numRows; r++) {
       for (let c = 0; c < this.numCols; c++) {
         delete this.sheet._checkboxes[(this.row + r) + ':' + (this.col + c)];
@@ -83,14 +95,44 @@ class MockRange {
   hasCheckbox() {
     return !!(this.sheet._checkboxes && this.sheet._checkboxes[this.row + ':' + this.col]);
   }
-  setBackground() { return this; }
-  setFontColor() { return this; }
-  setFontWeight() { return this; }
-  setFontSize() { return this; }
-  setFontStyle() { return this; }
-  setHorizontalAlignment() { return this; }
-  setVerticalAlignment() { return this; }
-  setNumberFormat() { return this; }
+  _setFmt(prop, val) {
+    if (!this.sheet._formats) this.sheet._formats = {};
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        const key = (this.row + r) + ':' + (this.col + c);
+        if (!this.sheet._formats[key]) this.sheet._formats[key] = {};
+        this.sheet._formats[key][prop] = val;
+      }
+    }
+    return this;
+  }
+  _getFmt(prop, defVal) {
+    const cell = this.sheet._formats && this.sheet._formats[this.row + ':' + this.col];
+    return (cell && cell[prop] !== undefined) ? cell[prop] : defVal;
+  }
+  clearFormat() {
+    if (!this.sheet._formats) this.sheet._formats = {};
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        delete this.sheet._formats[(this.row + r) + ':' + (this.col + c)];
+      }
+    }
+    return this;
+  }
+  setBackground(v) { return this._setFmt('background', v); }
+  getBackground() { return this._getFmt('background', '#FFFFFF'); }
+  setFontColor(v) { return this._setFmt('fontColor', v); }
+  getFontColor() { return this._getFmt('fontColor', '#000000'); }
+  setFontWeight(v) { return this._setFmt('fontWeight', v); }
+  getFontWeight() { return this._getFmt('fontWeight', 'normal'); }
+  setFontSize(v) { return this._setFmt('fontSize', v); }
+  getFontSize() { return this._getFmt('fontSize', 10); }
+  setFontStyle(v) { return this._setFmt('fontStyle', v); }
+  getFontStyle() { return this._getFmt('fontStyle', 'normal'); }
+  setWrap(v) { return this._setFmt('wrap', !!v); }
+  setHorizontalAlignment(v) { return this._setFmt('hAlign', v); }
+  setVerticalAlignment(v) { return this._setFmt('vAlign', v); }
+  setNumberFormat(v) { return this._setFmt('numberFormat', v); }
 }
 
 class MockSheet {
@@ -149,7 +191,10 @@ class MockSheet {
     }
   }
   setFrozenRows() {}
-  setConditionalFormatRules() {}
+  setConditionalFormatRules(rules) { this._condRules = (rules || []).slice(); }
+  getConditionalFormatRules() { return (this._condRules || []).slice(); }
+  clearConditionalFormatRules() { this._condRules = []; }
+  setColumnWidth() {}
 }
 
 function parseA1(cell) {
@@ -352,7 +397,17 @@ function createGasContext(options = {}) {
       getScriptProperties: () => ({
         getProperty: (k) => (Object.prototype.hasOwnProperty.call(scriptProps, k) ? scriptProps[k] : null),
         setProperty: (k, v) => { scriptProps[k] = String(v); }
-      })
+      }),
+      getUserProperties: () => {
+        const userKey = String(activeUserEmail || 'anonymous').trim().toLowerCase();
+        if (!scriptProps.__userProps) scriptProps.__userProps = {};
+        if (!scriptProps.__userProps[userKey]) scriptProps.__userProps[userKey] = {};
+        const bag = scriptProps.__userProps[userKey];
+        return {
+          getProperty: (k) => (Object.prototype.hasOwnProperty.call(bag, k) ? bag[k] : null),
+          setProperty: (k, v) => { bag[k] = String(v); }
+        };
+      }
     },
     ScriptApp: {
       getProjectTriggers: () => triggers.slice(),

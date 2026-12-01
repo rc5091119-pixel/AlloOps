@@ -11,6 +11,9 @@
     .badge-overdue { background: #FDECEA; color: #B3261E; }
     .badge-pending { background: #FFF8E1; color: #8A5A00; }
     .badge-rejected { background: #FCE8E6; color: #C5221F; }
+    .badge-review { background: #E8F0FE; color: #1967D2; }
+    .badge-upcoming { background: #F1F3F4; color: #5F6368; }
+    .section-title { font-weight: bold; font-size: 12px; color: #1F3A5F; margin: 14px 0 6px 0; text-transform: uppercase; letter-spacing: 0.3px; border-bottom: 1px solid #DADCE0; padding-bottom: 3px; }
     label { display: block; font-weight: bold; margin: 10px 0 4px 0; }
     select, input[type="text"], input[type="file"] { width: 100%; box-sizing: border-box; padding: 7px; border: 1px solid #DADCE0; border-radius: 4px; }
     .card { border: 1px solid #DADCE0; border-radius: 6px; padding: 10px; margin-top: 10px; background: #FAFAFA; }
@@ -47,12 +50,52 @@
       document.getElementById('taskList').innerHTML = '<p class="meta" style="color:#B3261E;">Unable to load tasks.</p>';
     }
 
-    function loadData() {
-      var emp = document.getElementById('empFilter').value || 'ALL';
+    var hasInitialized = false;
+    function loadData(explicitFilter) {
+      var emp = explicitFilter !== undefined
+        ? explicitFilter
+        : (hasInitialized ? (document.getElementById('empFilter').value || 'ALL') : '');
       google.script.run
         .withSuccessHandler(renderData)
         .withFailureHandler(handleLoadError)
         .getEmployeeSidebarData(emp);
+    }
+
+    function renderActionCard(c) {
+      var card = document.createElement('div');
+      card.className = 'card';
+      var statusCls = c.status === 'OVERDUE' ? 'badge-overdue' : (c.status === 'EVIDENCE_REJECTED' ? 'badge-rejected' : 'badge-pending');
+
+      var html = '<div><strong>' + escapeHtml(c.taskName) + '</strong> <span class="badge ' + statusCls + '">' + escapeHtml(c.status) + '</span></div>' +
+        '<div class="meta">Cycle: ' + escapeHtml(c.cycleId) + ' | Owner: ' + escapeHtml(c.assignedTo) + ' | Due: ' + escapeHtml(c.dueDate) + '</div>';
+
+      if (c.reviewNotes) {
+        html += '<div class="meta" style="color:#B3261E;">Manager Rejection / Note: ' + escapeHtml(c.reviewNotes) + '</div>';
+      }
+
+      if (c.proofType === 'TICKET_ID') {
+        html += '<label>Ticket ID</label>' +
+          '<input type="text" id="tkt_' + escapeHtml(c.cycleId) + '" placeholder="e.g. TKT-1042">' +
+          '<button onclick="submitTicket(\'' + escapeHtml(c.cycleId) + '\')">Submit Ticket Completion</button>';
+      } else if (c.proofType === 'TICKET_ID_AND_EVIDENCE') {
+        html += '<div class="meta" style="color:#B3261E;">Overdue portal task requires BOTH a valid Ticket ID and screenshot evidence with this code:</div>' +
+          '<label>Ticket ID</label>' +
+          '<input type="text" id="tkt_' + escapeHtml(c.cycleId) + '" value="' + escapeHtml(c.ticketId || '') + '" placeholder="e.g. TKT-1042">' +
+          '<div class="code-box">' + escapeHtml(c.verificationCode) + '</div>' +
+          '<input type="file" id="file_' + escapeHtml(c.cycleId) + '" accept="image/png,image/jpeg,image/webp,application/pdf">' +
+          '<button onclick="submitEvidence(\'' + escapeHtml(c.cycleId) + '\', true)">Submit Ticket ID &amp; Screenshot Evidence</button>';
+      } else if (c.proofType === 'SELF_CONFIRMATION') {
+        html += '<div class="meta">Confirm that you shared today\'s operational update in WhatsApp.</div>' +
+          '<button onclick="submitSelf(\'' + escapeHtml(c.cycleId) + '\')">Confirm Daily Update Sent</button>';
+      } else if (c.proofType === 'EVIDENCE_REQUIRED') {
+        html += '<div class="meta">Include this verification code in your WhatsApp update, then upload the screenshot:</div>' +
+          '<div class="code-box">' + escapeHtml(c.verificationCode) + '</div>' +
+          '<input type="file" id="file_' + escapeHtml(c.cycleId) + '" accept="image/png,image/jpeg,image/webp,application/pdf">' +
+          '<button onclick="submitEvidence(\'' + escapeHtml(c.cycleId) + '\', false)">Upload Screenshot Evidence</button>';
+      }
+
+      card.innerHTML = html;
+      return card;
     }
 
     function renderData(data) {
@@ -60,12 +103,13 @@
         if (!data || typeof data !== 'object') {
           throw new Error('Server returned empty or non-serializable data.');
         }
+        hasInitialized = true;
         var badge = document.getElementById('modeBadge');
         badge.textContent = data.isDemo ? 'DEMO' : 'LIVE';
         badge.className = 'badge ' + (data.isDemo ? 'badge-demo' : 'badge-live');
 
         var sel = document.getElementById('empFilter');
-        var current = sel.value || 'ALL';
+        var current = data.selectedFilter || sel.value || 'ALL';
         if (data.role === 'EMPLOYEE') {
           sel.innerHTML = '';
           (data.employees || ['My Tasks']).forEach(function(e) {
@@ -89,48 +133,69 @@
         }
 
         var container = document.getElementById('taskList');
-        if (!data.cycles || data.cycles.length === 0) {
-          container.innerHTML = '<p class="meta">No pending or overdue tasks.</p>';
+        container.innerHTML = '';
+
+        var cycles = data.cycles || [];
+        var overdueList = cycles.filter(function(c) { return c.status === 'OVERDUE' || c.status === 'EVIDENCE_REJECTED'; });
+        var pendingList = cycles.filter(function(c) { return c.status !== 'OVERDUE' && c.status !== 'EVIDENCE_REJECTED'; });
+        var reviewList = data.awaitingReview || [];
+        var upcomingList = data.upcomingCycles || [];
+
+        if (overdueList.length === 0 && pendingList.length === 0 && reviewList.length === 0 && upcomingList.length === 0) {
+          container.innerHTML = '<p class="meta">No tasks found for your account.</p>';
           return;
         }
 
-        container.innerHTML = '';
-        data.cycles.forEach(function(c) {
-          var card = document.createElement('div');
-          card.className = 'card';
-          var statusCls = c.status === 'OVERDUE' ? 'badge-overdue' : (c.status === 'EVIDENCE_REJECTED' ? 'badge-rejected' : 'badge-pending');
+        if (overdueList.length > 0) {
+          var hOver = document.createElement('div');
+          hOver.className = 'section-title';
+          hOver.textContent = 'Overdue & Rejected (' + overdueList.length + ')';
+          container.appendChild(hOver);
+          overdueList.forEach(function(c) { container.appendChild(renderActionCard(c)); });
+        }
 
-          var html = '<div><strong>' + escapeHtml(c.taskName) + '</strong> <span class="badge ' + statusCls + '">' + escapeHtml(c.status) + '</span></div>' +
-            '<div class="meta">Cycle: ' + escapeHtml(c.cycleId) + ' | Owner: ' + escapeHtml(c.assignedTo) + ' | Due: ' + escapeHtml(c.dueDate) + '</div>';
+        if (pendingList.length > 0) {
+          var hPend = document.createElement('div');
+          hPend.className = 'section-title';
+          hPend.textContent = 'Pending / Active (' + pendingList.length + ')';
+          container.appendChild(hPend);
+          pendingList.forEach(function(c) { container.appendChild(renderActionCard(c)); });
+        } else if (overdueList.length === 0) {
+          var noAct = document.createElement('p');
+          noAct.className = 'meta';
+          noAct.textContent = 'No overdue or pending tasks requiring action.';
+          container.appendChild(noAct);
+        }
 
-          if (c.reviewNotes) {
-            html += '<div class="meta" style="color:#B3261E;">Manager Note: ' + escapeHtml(c.reviewNotes) + '</div>';
-          }
+        if (reviewList.length > 0) {
+          var hRev = document.createElement('div');
+          hRev.className = 'section-title';
+          hRev.textContent = 'Awaiting Manager Review (' + reviewList.length + ')';
+          container.appendChild(hRev);
+          reviewList.forEach(function(c) {
+            var card = document.createElement('div');
+            card.className = 'card';
+            card.innerHTML = '<div><strong>' + escapeHtml(c.taskName) + '</strong> <span class="badge badge-review">' + escapeHtml(c.status) + '</span></div>' +
+              '<div class="meta">Cycle: ' + escapeHtml(c.cycleId) + ' | Due: ' + escapeHtml(c.dueDate) + '</div>' +
+              (c.ticketId ? '<div class="meta">Ticket ID: ' + escapeHtml(c.ticketId) + '</div>' : '') +
+              '<div class="meta">Submitted — awaiting Manager verification (read-only).</div>';
+            container.appendChild(card);
+          });
+        }
 
-          if (c.proofType === 'TICKET_ID') {
-            html += '<label>Ticket ID</label>' +
-              '<input type="text" id="tkt_' + escapeHtml(c.cycleId) + '" placeholder="e.g. TKT-1042">' +
-              '<button onclick="submitTicket(\'' + escapeHtml(c.cycleId) + '\')">Submit Ticket Completion</button>';
-          } else if (c.proofType === 'TICKET_ID_AND_EVIDENCE') {
-            html += '<div class="meta" style="color:#B3261E;">Overdue portal task requires BOTH a valid Ticket ID and screenshot evidence with this code:</div>' +
-              '<label>Ticket ID</label>' +
-              '<input type="text" id="tkt_' + escapeHtml(c.cycleId) + '" value="' + escapeHtml(c.ticketId || '') + '" placeholder="e.g. TKT-1042">' +
-              '<div class="code-box">' + escapeHtml(c.verificationCode) + '</div>' +
-              '<input type="file" id="file_' + escapeHtml(c.cycleId) + '" accept="image/png,image/jpeg,image/webp,application/pdf">' +
-              '<button onclick="submitEvidence(\'' + escapeHtml(c.cycleId) + '\', true)">Submit Ticket ID &amp; Screenshot Evidence</button>';
-          } else if (c.proofType === 'SELF_CONFIRMATION') {
-            html += '<div class="meta">Confirm that you shared today\'s operational update in WhatsApp.</div>' +
-              '<button onclick="submitSelf(\'' + escapeHtml(c.cycleId) + '\')">Confirm Daily Update Sent</button>';
-          } else if (c.proofType === 'EVIDENCE_REQUIRED') {
-            html += '<div class="meta">Include this verification code in your WhatsApp update, then upload the screenshot:</div>' +
-              '<div class="code-box">' + escapeHtml(c.verificationCode) + '</div>' +
-              '<input type="file" id="file_' + escapeHtml(c.cycleId) + '" accept="image/png,image/jpeg,image/webp,application/pdf">' +
-              '<button onclick="submitEvidence(\'' + escapeHtml(c.cycleId) + '\', false)">Upload Screenshot Evidence</button>';
-          }
-
-          card.innerHTML = html;
-          container.appendChild(card);
-        });
+        if (upcomingList.length > 0) {
+          var hUp = document.createElement('div');
+          hUp.className = 'section-title';
+          hUp.textContent = 'Upcoming (Not Yet Actionable — ' + upcomingList.length + ')';
+          container.appendChild(hUp);
+          upcomingList.forEach(function(c) {
+            var card = document.createElement('div');
+            card.className = 'card';
+            card.innerHTML = '<div><strong>' + escapeHtml(c.taskName) + '</strong> <span class="badge badge-upcoming">UPCOMING</span></div>' +
+              '<div class="meta">Cycle: ' + escapeHtml(c.cycleId) + ' | Actionable From: ' + escapeHtml(c.availableFrom) + ' | Due: ' + escapeHtml(c.dueDate) + '</div>';
+            container.appendChild(card);
+          });
+        }
       } catch (err) {
         handleLoadError(err);
       }

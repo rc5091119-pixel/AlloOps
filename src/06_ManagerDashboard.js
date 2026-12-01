@@ -94,8 +94,10 @@ function refreshManagerDashboard(ssOverride) {
 
   var config = loadConfig(ss);
   var isDemo = String(config.DEMO_MODE).toUpperCase() === 'TRUE';
-  var todayStr = formatDateIST(getNow(config));
+  var nowMgr = getNow(config);
   var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+  var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
+  var tasks = tmSheet ? readSheetObjects(tmSheet) : [];
 
   var cycles = readSheetObjects(tcSheet).filter(function (c) {
     return (String(c.Is_Demo).toUpperCase() === 'TRUE') === isDemo;
@@ -114,6 +116,8 @@ function refreshManagerDashboard(ssOverride) {
   var queue = [];
   var dueToday = [];
   var upcoming = [];
+  var completedList = [];
+  var prevCycleById = buildPrevCycleMap(cycles);
 
   cycles.forEach(function (c) {
     var emp = String(c.Assigned_To || 'Unassigned').trim();
@@ -122,8 +126,8 @@ function refreshManagerDashboard(ssOverride) {
     }
     byEmployee[emp].total++;
 
-    var cls = classifyCycleForDashboard(c, todayStr);
-    if (cls === 'DUE_TODAY') {
+    var cls = classifyCycleForDashboard(c, nowMgr, prevCycleById[c.Cycle_ID]);
+    if (cls === 'DUE_TODAY' || cls === 'PENDING') {
       counts.pending++;
       byEmployee[emp].pending++;
       dueToday.push(c);
@@ -138,9 +142,11 @@ function refreshManagerDashboard(ssOverride) {
     } else if (cls === 'COMPLETED') {
       counts.completed++;
       byEmployee[emp].completed++;
+      completedList.push(c);
     } else if (cls === 'EVIDENCE_PENDING') {
       counts.evidenceReview++;
       queue.push(c);
+      completedList.push(c);
     }
 
     if (String(c.Leadership_Escalated).toUpperCase() === 'TRUE') {
@@ -149,8 +155,8 @@ function refreshManagerDashboard(ssOverride) {
     }
   });
 
-  var lastRow = Math.max(sheet.getLastRow(), 40);
-  sheet.getRange(1, 1, lastRow, MGR_QUEUE_HEADERS.length).clearContent();
+  var lastRow = Math.max(sheet.getLastRow(), 60);
+  resetDashboardSheetPresentation_(sheet, lastRow, MGR_QUEUE_HEADERS.length);
 
   // Title & Mode
   sheet.getRange('A1').setValue('AlloOps — Centralized Manager Dashboard');
@@ -173,9 +179,9 @@ function refreshManagerDashboard(ssOverride) {
     sheet.getRange(8, 1).setValue('No task cycles recorded yet.');
   }
 
-  // Actionable Queue
+  // 1. Overdue, Escalated & Evidence Review Queue
   var queueTitleRow = 8 + Math.max(empRows.length, 1) + 2;
-  sheet.getRange(queueTitleRow, 1).setValue('Overdue, Escalated & Evidence Review Queue (Use AlloOps > Manager Review Sidebar to Acknowledge / Approve)');
+  sheet.getRange(queueTitleRow, 1).setValue('1. Overdue, Escalated & Evidence Review Queue (Use AlloOps > Manager Review Sidebar to Acknowledge / Approve)');
   var queueHeaderRow = queueTitleRow + 1;
   sheet.getRange(queueHeaderRow, 1, 1, MGR_QUEUE_HEADERS.length).setValues([MGR_QUEUE_HEADERS]);
 
@@ -204,42 +210,97 @@ function refreshManagerDashboard(ssOverride) {
   }
 
   var now = getNow(config);
-  // Due Today (Pending Employee Action)
+  // 2. Pending / Active Tasks (Within Action Window)
   var todayTitleRow = queueHeaderRow + 1 + Math.max(queue.length, 1) + 2;
-  sheet.getRange(todayTitleRow, 1).setValue('Due Today (Pending Employee Action)');
+  sheet.getRange(todayTitleRow, 1).setValue('2. Pending / Active Tasks (Within Action Window)');
   var todayHeaderRow = todayTitleRow + 1;
-  sheet.getRange(todayHeaderRow, 1, 1, 6).setValues([['Cycle_ID', 'Task_Name', 'Assigned_To', 'Due_Date', 'Due_Timestamp', 'Proof_Type']]);
+  sheet.getRange(todayHeaderRow, 1, 1, 7).setValues([['Cycle_ID', 'Task_Name', 'Assigned_To', 'Available_From', 'Due_Date', 'Due_Timestamp', 'Proof_Type']]);
   if (dueToday.length > 0) {
     dueToday.sort(function (a, b) { return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date)); });
     var todayRows = dueToday.map(function (c) {
       var effProof = resolveEffectiveProofRequirement(c, config, now).effectiveProofType;
-      return [c.Cycle_ID, c.Task_Name, c.Assigned_To, normalizeDateString(c.Due_Date), c.Due_Timestamp, effProof];
+      return [
+        c.Cycle_ID,
+        c.Task_Name,
+        c.Assigned_To,
+        normalizeDateString(c.Available_From) || normalizeDateString(c.Due_Date),
+        normalizeDateString(c.Due_Date),
+        c.Due_Timestamp,
+        effProof
+      ];
     });
-    sheet.getRange(todayHeaderRow + 1, 1, todayRows.length, 6).setValues(todayRows);
+    sheet.getRange(todayHeaderRow + 1, 1, todayRows.length, 7).setValues(todayRows);
   } else {
-    sheet.getRange(todayHeaderRow + 1, 1).setValue('No tasks due today awaiting employee action.');
+    sheet.getRange(todayHeaderRow + 1, 1).setValue('No active pending tasks awaiting employee action.');
   }
 
-  // Upcoming Deadlines (Future Dates Only: Due_Date > todayStr)
+  // 3. Upcoming Scheduled Cycles (Before Action Window) + COMPLETION_BASED notes
   var upTitleRow = todayHeaderRow + 1 + Math.max(dueToday.length, 1) + 2;
-  sheet.getRange(upTitleRow, 1).setValue('Upcoming Deadlines (Future Dates Only)');
+  sheet.getRange(upTitleRow, 1).setValue('3. Upcoming Scheduled Cycles (Before Action Window)');
   var upHeaderRow = upTitleRow + 1;
-  sheet.getRange(upHeaderRow, 1, 1, 6).setValues([['Cycle_ID', 'Task_Name', 'Assigned_To', 'Due_Date', 'Due_Timestamp', 'Proof_Type']]);
-  if (upcoming.length > 0) {
-    upcoming.sort(function (a, b) { return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date)); });
-    var upRows = upcoming.slice(0, 20).map(function (c) {
-      var effProof = resolveEffectiveProofRequirement(c, config, now).effectiveProofType;
-      return [c.Cycle_ID, c.Task_Name, c.Assigned_To, normalizeDateString(c.Due_Date), c.Due_Timestamp, effProof];
-    });
-    sheet.getRange(upHeaderRow + 1, 1, upRows.length, 6).setValues(upRows);
+  sheet.getRange(upHeaderRow, 1, 1, 7).setValues([['Cycle_ID', 'Task_Name', 'Assigned_To', 'Available_From', 'Due_Date', 'Due_Timestamp', 'Proof_Type']]);
+  upcoming.sort(function (a, b) { return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date)); });
+  var upRows = upcoming.slice(0, 20).map(function (c) {
+    var effProof = resolveEffectiveProofRequirement(c, config, now).effectiveProofType;
+    return [
+      c.Cycle_ID,
+      c.Task_Name,
+      c.Assigned_To,
+      normalizeDateString(c.Available_From) || normalizeDateString(c.Due_Date),
+      normalizeDateString(c.Due_Date),
+      c.Due_Timestamp,
+      effProof
+    ];
+  });
+  var cbNotes = buildCompletionBasedPendingNotes_(tasks, cycles, 'ALL');
+  cbNotes.forEach(function (noteRow) {
+    upRows.push([
+      noteRow[0],
+      noteRow[1],
+      noteRow[2],
+      '—',
+      '—',
+      noteRow[6],
+      noteRow[7]
+    ]);
+  });
+  if (upRows.length > 0) {
+    sheet.getRange(upHeaderRow + 1, 1, upRows.length, 7).setValues(upRows);
   } else {
-    sheet.getRange(upHeaderRow + 1, 1).setValue('No upcoming future deadlines.');
+    sheet.getRange(upHeaderRow + 1, 1).setValue('No upcoming future cycles scheduled.');
   }
 
-  formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, todayTitleRow, todayHeaderRow, upTitleRow, upHeaderRow);
+  // 4. Completed & Submitted Tasks
+  var compTitleRow = upHeaderRow + 1 + Math.max(upRows.length, 1) + 2;
+  sheet.getRange(compTitleRow, 1).setValue('4. Completed & Submitted Tasks');
+  var compHeaderRow = compTitleRow + 1;
+  var compHeaders = ['Cycle_ID', 'Task_Name', 'Assigned_To', 'Due_Date', 'Status', 'Completed_At', 'Completed_By', 'Evidence_Review_Status'];
+  sheet.getRange(compHeaderRow, 1, 1, compHeaders.length).setValues([compHeaders]);
+  if (completedList.length > 0) {
+    completedList.sort(function (a, b) {
+      return String(b.Updated_At || b.Due_Date).localeCompare(String(a.Updated_At || a.Due_Date));
+    });
+    var compRows = completedList.slice(0, 20).map(function (c) {
+      return [
+        c.Cycle_ID,
+        c.Task_Name,
+        c.Assigned_To,
+        normalizeDateString(c.Due_Date),
+        c.Status,
+        c.Completed_At || '',
+        c.Completed_By || '',
+        c.Evidence_Review_Status || ''
+      ];
+    });
+    sheet.getRange(compHeaderRow + 1, 1, compRows.length, compHeaders.length).setValues(compRows);
+  } else {
+    sheet.getRange(compHeaderRow + 1, 1).setValue('No completed or submitted tasks yet.');
+  }
+
+  formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, todayTitleRow, todayHeaderRow, upTitleRow, upHeaderRow, compTitleRow, compHeaderRow, compHeaders.length);
 }
 
-function formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, todayTitleRow, todayHeaderRow, upTitleRow, upHeaderRow) {
+function formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, todayTitleRow, todayHeaderRow, upTitleRow, upHeaderRow, compTitleRow, compHeaderRow, compColCount) {
   try {
     sheet.getRange('A1:N1').setBackground(COLORS.HEADER_BG).setFontColor(COLORS.HEADER_FG).setFontWeight('bold').setFontSize(13);
     sheet.getRange('A3:F3').setBackground(COLORS.SUBHEADER_BG).setFontWeight('bold');
@@ -249,9 +310,11 @@ function formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, todayTitl
     sheet.getRange(queueTitleRow, 1).setFontWeight('bold').setFontSize(11);
     sheet.getRange(queueHeaderRow, 1, 1, MGR_QUEUE_HEADERS.length).setBackground(COLORS.HEADER_BG).setFontColor(COLORS.HEADER_FG).setFontWeight('bold');
     sheet.getRange(todayTitleRow, 1).setFontWeight('bold').setFontSize(11);
-    sheet.getRange(todayHeaderRow, 1, 1, 6).setBackground(COLORS.SUBHEADER_BG).setFontWeight('bold');
+    sheet.getRange(todayHeaderRow, 1, 1, 7).setBackground(COLORS.SUBHEADER_BG).setFontWeight('bold');
     sheet.getRange(upTitleRow, 1).setFontWeight('bold').setFontSize(11);
-    sheet.getRange(upHeaderRow, 1, 1, 6).setBackground(COLORS.SUBHEADER_BG).setFontWeight('bold');
+    sheet.getRange(upHeaderRow, 1, 1, 7).setBackground(COLORS.SUBHEADER_BG).setFontWeight('bold');
+    sheet.getRange(compTitleRow, 1).setFontWeight('bold').setFontSize(11);
+    sheet.getRange(compHeaderRow, 1, 1, compColCount).setBackground(COLORS.SUBHEADER_BG).setFontWeight('bold');
   } catch (e) {}
 }
 

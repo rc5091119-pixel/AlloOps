@@ -119,15 +119,39 @@ function sendEmailWithRetry_(ss, eventType, cycle, recipients, subject, body, co
   if (isNaN(maxRetries) || maxRetries < 1) maxRetries = 3;
 
   var lastError = '';
+  var transmitted = false;
+  var sentAtStr = '';
+  var usedAttempt = 0;
+
+  // Step 1: Transmission retry loop (never retries once MailApp.sendEmail succeeds)
   for (var attempt = 1; attempt <= maxRetries; attempt++) {
+    var existingMarker = getScriptProp_(propKey);
+    if (existingMarker) {
+      transmitted = true;
+      sentAtStr = existingMarker;
+      usedAttempt = attempt - 1;
+      break;
+    }
     try {
       MailApp.sendEmail({
         to: recipientStr,
         subject: subject,
         body: body
       });
-      // Record durable transmission marker immediately before sheet writes
-      setScriptProp_(propKey, formatTimestampIST(getNow(config)));
+      // Record durable transmission marker immediately after MailApp.sendEmail returns
+      sentAtStr = formatTimestampIST(getNow(config));
+      setScriptProp_(propKey, sentAtStr);
+      transmitted = true;
+      usedAttempt = attempt;
+      break;
+    } catch (err) {
+      lastError = err && err.message ? err.message : String(err);
+    }
+  }
+
+  if (transmitted) {
+    // Step 2: Post-transmission persistence (failure here must NEVER trigger a resend)
+    try {
       appendNotificationLog(ss, {
         Event_Type: eventType,
         Cycle_ID: cycle.Cycle_ID,
@@ -135,27 +159,59 @@ function sendEmailWithRetry_(ss, eventType, cycle, recipients, subject, body, co
         Subject: subject,
         Status: NOTIFICATION_STATUS.SENT,
         Error_Message: '',
-        Attempt_Count: attempt,
+        Attempt_Count: usedAttempt,
         Is_Demo: isDemo
       }, config);
-      return { ok: true, status: NOTIFICATION_STATUS.SENT };
-    } catch (err) {
-      lastError = err && err.message ? err.message : String(err);
+      return { ok: true, status: NOTIFICATION_STATUS.SENT, sentAt: sentAtStr };
+    } catch (logErr) {
+      var logErrMsg = logErr && logErr.message ? logErr.message : String(logErr);
+      setScriptProp_('PENDING_LOG_' + eventType + '_' + cycle.Cycle_ID, JSON.stringify({
+        Event_Type: eventType,
+        Cycle_ID: cycle.Cycle_ID,
+        Recipient: recipientStr,
+        Subject: subject,
+        Status: NOTIFICATION_STATUS.SENT,
+        Error_Message: 'Recovered after post-send Notification_Log write failure: ' + logErrMsg,
+        Attempt_Count: usedAttempt,
+        Is_Demo: isDemo,
+        Timestamp: sentAtStr
+      }));
+      return { ok: true, status: NOTIFICATION_STATUS.SENT, sentAt: sentAtStr, logError: logErrMsg };
     }
   }
 
-  appendNotificationLog(ss, {
-    Event_Type: eventType,
-    Cycle_ID: cycle.Cycle_ID,
-    Recipient: recipientStr,
-    Subject: subject,
-    Status: NOTIFICATION_STATUS.FAILED,
-    Error_Message: lastError,
-    Attempt_Count: maxRetries,
-    Is_Demo: isDemo
-  }, config);
+  try {
+    appendNotificationLog(ss, {
+      Event_Type: eventType,
+      Cycle_ID: cycle.Cycle_ID,
+      Recipient: recipientStr,
+      Subject: subject,
+      Status: NOTIFICATION_STATUS.FAILED,
+      Error_Message: lastError,
+      Attempt_Count: maxRetries,
+      Is_Demo: isDemo
+    }, config);
+  } catch (failLogErr) {}
 
   return { ok: false, status: NOTIFICATION_STATUS.FAILED, error: lastError };
+}
+
+/**
+ * Safely recovers any pending Notification_Log rows whose transmission succeeded
+ * earlier but whose sheet append threw an error.
+ */
+function recoverPendingNotificationLogs_(ss, eventType, cycleId, config) {
+  var pendingKey = 'PENDING_LOG_' + eventType + '_' + cycleId;
+  var raw = getScriptProp_(pendingKey);
+  if (!raw) return false;
+  try {
+    var payload = JSON.parse(raw);
+    appendNotificationLog(ss, payload, config);
+    setScriptProp_(pendingKey, '');
+    return true;
+  } catch (e) {
+    return false;
+  }
 }
 
 function getSpreadsheetUrlSafe_(ss) {
@@ -187,23 +243,32 @@ function buildManagerAlertBody_(cycle, ssUrl) {
 }
 
 function buildLeadershipEscalationBody_(cycle, reason, ssUrl) {
-  return [
+  var isSubmitted = String(cycle.Status || '') === CYCLE_STATUS.EVIDENCE_SUBMITTED;
+  var intro = isSubmitted
+    ? 'Evidence has been submitted by the employee and is awaiting Manager verification/approval past the SLA:'
+    : 'An overdue operational task has breached its SLA and is escalated to leadership:';
+  var lines = [
     'AlloOps — LEADERSHIP ESCALATION',
     '',
-    'An overdue operational task has breached its SLA and is escalated to leadership:',
+    intro,
     '',
     'Escalation Reason: ' + reason,
     'Employee: ' + cycle.Assigned_To + ' (' + cycle.Employee_Email + ')',
     'Task Name: ' + cycle.Task_Name,
     'Cycle ID: ' + cycle.Cycle_ID,
     'Original Deadline (IST): ' + cycle.Due_Timestamp,
-    'Current Status: ' + cycle.Status,
-    'Manager Alert Sent At: ' + (cycle.Manager_Alert_Sent_At || 'N/A'),
-    'Manager Acknowledgement: ' + (cycle.Manager_Ack_Status || ACK_STATUS.NONE),
-    'Manager Comments: ' + (cycle.Manager_Comments || 'None'),
-    '',
-    'Dashboard Link: ' + ssUrl
-  ].join('\n');
+    'Current Status: ' + cycle.Status
+  ];
+  if (isSubmitted) {
+    lines.push('Evidence Submitted At: ' + (cycle.Completed_At || 'N/A'));
+    lines.push('Evidence URL: ' + (cycle.Evidence_URL || 'N/A'));
+  }
+  lines.push('Manager Alert Sent At: ' + (cycle.Manager_Alert_Sent_At || 'N/A'));
+  lines.push('Manager Acknowledgement: ' + (cycle.Manager_Ack_Status || ACK_STATUS.NONE));
+  lines.push('Manager Comments: ' + (cycle.Manager_Comments || 'None'));
+  lines.push('');
+  lines.push('Dashboard Link: ' + ssUrl);
+  return lines.join('\n');
 }
 
 /**
@@ -229,7 +294,8 @@ function runSLAMonitor(ssOverride) {
   });
 }
 
-function runSLAMonitorInternal_(ss) {
+function runSLAMonitorInternal_(ss, options) {
+  var opts = options || {};
   var config = loadConfig(ss);
   var isDemo = String(config.DEMO_MODE).toUpperCase() === 'TRUE';
   var isDryRun = String(config.DRY_RUN_MODE).toUpperCase() === 'TRUE';
@@ -240,12 +306,14 @@ function runSLAMonitorInternal_(ss) {
   var ssUrl = getSpreadsheetUrlSafe_(ss);
 
   // Ensure cycles are up-to-date first (reuses held lock)
-  generateCyclesForAllTasksInternal_(ss, { isDemo: isDemo });
+  generateCyclesForAllTasksInternal_(ss, { isDemo: isDemo, taskIdFilter: opts.taskIdFilter || null });
 
   var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
   var nlSheet = ss.getSheetByName(SHEETS.NOTIFICATION_LOG);
   var cycles = readSheetObjects(tcSheet).filter(function (c) {
-    return (String(c.Is_Demo).toUpperCase() === 'TRUE') === isDemo;
+    if ((String(c.Is_Demo).toUpperCase() === 'TRUE') !== isDemo) return false;
+    if (opts.taskIdFilter && String(c.Task_ID || '').trim() !== String(opts.taskIdFilter).trim()) return false;
+    return true;
   });
   var notifLogs = readSheetObjects(nlSheet);
 
@@ -268,18 +336,26 @@ function runSLAMonitorInternal_(ss) {
   };
 
   cycles.forEach(function (cycle) {
-    // Completed or submitted/verified cycles never trigger new overdue alerts
-    if (!isCycleOpenForEmployee(cycle.Status)) {
+    // Only COMPLETED and EVIDENCE_VERIFIED are terminal; EVIDENCE_SUBMITTED remains subject to review/resolution SLA!
+    if (cycle.Status === CYCLE_STATUS.COMPLETED || cycle.Status === CYCLE_STATUS.EVIDENCE_VERIFIED) {
       return;
     }
+
+    // Recover any pending notification log entries for this cycle before checking duplicates
+    [NOTIFICATION_EVENT.EMPLOYEE_REMINDER, NOTIFICATION_EVENT.MANAGER_ALERT, NOTIFICATION_EVENT.LEADERSHIP_ESCALATION].forEach(function (evt) {
+      if (recoverPendingNotificationLogs_(ss, evt, cycle.Cycle_ID, config)) {
+        notifLogs = readSheetObjects(nlSheet);
+      }
+    });
 
     var dueDt = new Date(cycle.Due_Timestamp);
     if (isNaN(dueDt.getTime())) return;
     var dueMs = dueDt.getTime();
     var dirty = false;
+    var isAwaitingEvidenceReview = (cycle.Status === CYCLE_STATUS.EVIDENCE_SUBMITTED);
 
     // A. Optional employee reminder (e.g. 16:00 on Due_Date, before deadline)
-    if (cycle.Status === CYCLE_STATUS.PENDING && nowMs < dueMs && normalizeDateString(cycle.Due_Date) === todayStr) {
+    if (!isAwaitingEvidenceReview && cycle.Status === CYCLE_STATUS.PENDING && nowMs < dueMs && normalizeDateString(cycle.Due_Date) === todayStr) {
       var reminderTime = String(config.EMPLOYEE_REMINDER_TIME || '').trim();
       if (reminderTime) {
         var remDt = parseDateTimeIST(todayStr, reminderTime);
@@ -304,7 +380,7 @@ function runSLAMonitorInternal_(ss) {
 
     // B. Missed deadline -> OVERDUE + Overdue Evidence Policy + Manager Alert
     if (nowMs > dueMs) {
-      if (cycle.Status === CYCLE_STATUS.PENDING) {
+      if (!isAwaitingEvidenceReview && cycle.Status === CYCLE_STATUS.PENDING) {
         cycle.Status = CYCLE_STATUS.OVERDUE;
         cycle.Updated_At = nowStr;
         dirty = true;
@@ -312,7 +388,7 @@ function runSLAMonitorInternal_(ss) {
         appendAuditLog(ss, 'SYSTEM_SLA', 'MARKED_OVERDUE', 'CYCLE', cycle.Cycle_ID, { dueTimestamp: cycle.Due_Timestamp }, isDemo, config);
       }
 
-      if (typeof upgradeCycleToOverdueEvidenceIfNeeded_ === 'function') {
+      if (!isAwaitingEvidenceReview && typeof upgradeCycleToOverdueEvidenceIfNeeded_ === 'function') {
         if (upgradeCycleToOverdueEvidenceIfNeeded_(ss, tcSheet, cycle, config, 'SYSTEM_SLA', now, true)) {
           dirty = true;
         }
@@ -324,7 +400,7 @@ function runSLAMonitorInternal_(ss) {
         ? hasNotificationBeenLogged_(notifLogs, NOTIFICATION_EVENT.MANAGER_ALERT, cycle.Cycle_ID, true)
         : realAlertSent;
 
-      if (!alertAlreadyHandled) {
+      if (!isAwaitingEvidenceReview && !alertAlreadyHandled) {
         var alertRes = sendEmailWithRetry_(
           ss,
           NOTIFICATION_EVENT.MANAGER_ALERT,
@@ -361,14 +437,16 @@ function runSLAMonitorInternal_(ss) {
       var hasEffectiveAlert = (String(cycle.Manager_Alert_Sent).toUpperCase() === 'TRUE') ||
         (isDryRun && !!effectiveAlertSentAt);
 
-      if (!alreadyEscalated && hasEffectiveAlert) {
+      if (!alreadyEscalated && (hasEffectiveAlert || isAwaitingEvidenceReview)) {
         var escalationReason = '';
 
-        // 1. Check Manager Acknowledgement SLA
-        if (cycle.Manager_Ack_Status !== ACK_STATUS.ACKNOWLEDGED && effectiveAlertSentAt) {
+        // 1. Check Manager Acknowledgement SLA (when manager alert was sent)
+        if (hasEffectiveAlert && cycle.Manager_Ack_Status !== ACK_STATUS.ACKNOWLEDGED && effectiveAlertSentAt) {
           var alertDt = new Date(effectiveAlertSentAt);
           if (!isNaN(alertDt.getTime()) && (nowMs - alertDt.getTime()) >= ackWindowMs) {
-            escalationReason = 'MANAGER_ACK_SLA_EXCEEDED (' + ackMinutes + ' min without acknowledgement)';
+            escalationReason = isAwaitingEvidenceReview
+              ? ('EVIDENCE_REVIEW_ACK_SLA_EXCEEDED (' + ackMinutes + ' min without manager acknowledgement/review)')
+              : ('MANAGER_ACK_SLA_EXCEEDED (' + ackMinutes + ' min without acknowledgement)');
           }
         }
 
@@ -376,7 +454,9 @@ function runSLAMonitorInternal_(ss) {
         if (!escalationReason) {
           var resDeadline = getResolutionDeadlineDate(cycle.Due_Date, config);
           if (nowMs >= resDeadline.getTime()) {
-            escalationReason = 'RESOLUTION_SLA_EXCEEDED (unresolved past ' + formatTimestampIST(resDeadline) + ')';
+            escalationReason = isAwaitingEvidenceReview
+              ? ('EVIDENCE_REVIEW_SLA_EXCEEDED (evidence submitted and awaiting Manager approval past ' + formatTimestampIST(resDeadline) + ')')
+              : ('RESOLUTION_SLA_EXCEEDED (unresolved past ' + formatTimestampIST(resDeadline) + ')');
           }
         }
 

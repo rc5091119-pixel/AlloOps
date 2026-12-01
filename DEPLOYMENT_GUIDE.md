@@ -1,48 +1,27 @@
 # Deployment Guide — AlloOps
 
-Follow these steps to deploy AlloOps to a live Google Spreadsheet:
+Follow these steps to deploy or update AlloOps on a Google Spreadsheet (never reset or recreate an existing live spreadsheet):
 
-## 1. Create the Google Spreadsheet
-1. Go to [Google Sheets](https://sheets.google.com) and create a new blank spreadsheet named **`AlloOps`**.
-2. Open **Extensions > Apps Script**.
-
-## 2. Install the Code (Choose Option A or Option B)
-
-### Option A: Using `clasp` (Recommended)
-1. Copy `.clasp.json.example` to `.clasp.json` and replace `REPLACE_WITH_YOUR_APPS_SCRIPT_ID` with the Script ID from **Project Settings** in the Apps Script editor.
+## 1. Install or Update Code (`clasp`)
+1. Copy `.clasp.json.example` to `.clasp.json` and set your Apps Script `scriptId`.
 2. Run:
    ```bash
    npx @google/clasp login
    npx @google/clasp push
    ```
+   *(Or paste `src/*.js`, `src/appsscript.json`, `EmployeeSidebar.html`, and `ManagerSidebar.html` manually in **Extensions > Apps Script**.)*
 
-### Option B: Manual Copy-Paste
-1. In the Apps Script editor, enable **Project Settings > Show "appsscript.json" manifest file in editor** and paste the contents of `src/appsscript.json`.
-2. Create script files matching `src/00_Constants.js` through `src/08_TriggersAndDemo.js` and HTML files `EmployeeSidebar.html` and `ManagerSidebar.html`, pasting each file's contents.
+## 2. Non-Destructive Initialization / Migration
+1. Reload the Google Spreadsheet (as the configured Manager).
+2. Run **`AlloOps > Admin & Setup > Setup / Initialize System`** (or `setupSystem()` in Apps Script) to non-destructively append any new columns (`Initial_Due_Date`, `Action_Window_Days`, `Available_From`), backfill defaults, sync `ALLOOPS_TRUSTED_AUTH_STATE`, and refresh dashboards.
+3. Run **`AlloOps > Admin & Setup > Migrate Missing Config`** if upgrading an older `Configuration` sheet (e.g., to append `REQUIRE_EVIDENCE_ON_OVERDUE = TRUE`).
 
-## 3. Initialize & Authorize
-1. In the Apps Script editor, select **`setupSystem`** from the function dropdown and click **Run**.
-2. Complete the Google OAuth consent prompt (authorize Sheets, Drive, MailApp, and Triggers).
-3. Reload the Google Spreadsheet; the **`AlloOps`** custom menu will appear.
+## 3. Configure Emails & Install Triggers
+1. In **`Configuration`**, set **`MANAGER_EMAIL`** and **`LEADERSHIP_EMAILS`** to valid email addresses. Keep **`ALLOW_UNAUTHENTICATED_EDIT_FALLBACK = FALSE`** for Google Workspace accounts.
+2. In **`Task_Master`**, verify `Employee_Email` (`D2:D5`) matches each employee's authenticated Google account email.
+3. Run **`AlloOps > Admin & Setup > Install Time-Driven Triggers`** to install the 15-minute `scheduledRunSLAMonitor` and daily `08:30` IST `scheduledGenerateCycles` triggers, then verify them under **Apps Script > Triggers**.
 
-## 4. Configure Test Emails & Install Triggers
-1. Open **`Configuration`** and set **`MANAGER_EMAIL`** and **`LEADERSHIP_EMAILS`** to your own test email addresses.
-2. Update **`Task_Master`** `Employee_Email` cells (`D2:D5`) to your test addresses.
-3. Set **`DRY_RUN_MODE`** to **`FALSE`** only when ready to send real test emails (leave `TRUE` for silent logging).
-4. Click **`AlloOps > Admin & Setup > Install Time-Driven Triggers`** to install the 15-minute SLA monitor and daily 08:30 IST cycle generator.
-
-## 5. Run Live Tests & Manual End-to-End Verification Checklist
-1. **Batched Live Integration Suite (Demo/Dry-Run)**:
-   - Run **`AlloOps > Demo & Testing > Run Test Batch 1`** through **`Run Test Batch 4`** (or **`Resume Remaining Test Batches`**), then **`View Consolidated Test Report`**.
-   - Each batch runs in isolated `LTEST-<id>` records with `DRY_RUN_MODE=TRUE` forced, preserves live and manual `DEMO-*` records, and auto-recovers configuration if interrupted.
-2. **Manual Real-Account & Gmail Verification**:
-   - Confirm `Configuration` has your real test `MANAGER_EMAIL`, `LEADERSHIP_EMAILS`, and `Task_Master` employee emails.
-   - If testing from a consumer `@gmail.com` account where `Session.getActiveUser().getEmail()` is blank, temporarily set `ALLOW_UNAUTHENTICATED_EDIT_FALLBACK` to `TRUE` in `Configuration` (keep `FALSE` for Google Workspace).
-   - Set `DRY_RUN_MODE` to `FALSE` only when ready to verify real Gmail delivery on an isolated `Is_Demo=TRUE` cycle, then restore `DRY_RUN_MODE=TRUE` before sharing if needed.
-   - Verify `Employee_Dashboard` separates actionable tasks (`Due_Date <= today`) from upcoming future cycles, and verify `Manager Review Sidebar` Drive links open cleanly.
-
-## 6. Share for Submission
-1. Click **Share** in Google Sheets and grant
-   **Editor** access to the authorized reviewer
-   or hiring team as instructed.
-2. Confirm `DRY_RUN_MODE` and `Task_Master` emails are set appropriately before sharing.
+## 4. Isolated Live Integration Tests & Two-Account Verification
+1. Run **`AlloOps > Demo & Testing > Run Test Batch 1`** through **`Run Test Batch 4`** (or **`Resume Remaining Test Batches`**), then **`View Consolidated Test Report`**.
+   - Each batch creates isolated `LTEST-<id>` task definitions/cycles, forces `DRY_RUN_MODE=TRUE` (no real emails), and cleans up all temporary rows.
+2. Perform two-account manual verification (Manager account + Employee account) to confirm `Employee_Dashboard!B2` is manager-only, `Employee Action Sidebar` shows only the employee's own overdue/pending/rejected/review/upcoming tasks, and `DRY_RUN_MODE=FALSE` sends real alerts only when intentionally enabled.

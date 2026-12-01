@@ -52,6 +52,16 @@ function setupSystem(ssOverride) {
         rowCopy[13] = nowStr; // Updated_At
         tmSheet.appendRow(rowCopy);
       });
+    } else {
+      // Non-destructively backfill blank Action_Window_Days on existing Task_Master rows
+      var existingTasks = readSheetObjects(tmSheet);
+      existingTasks.forEach(function (task) {
+        var rawWin = String(task.Action_Window_Days || '').trim();
+        if (!rawWin && typeof getEffectiveActionWindowDays === 'function') {
+          task.Action_Window_Days = String(getEffectiveActionWindowDays(task));
+          writeSheetRowByIndex(tmSheet, HEADERS.TASK_MASTER, task._rowIndex, task);
+        }
+      });
     }
     applyTaskMasterValidationAndFormat_(tmSheet);
 
@@ -63,6 +73,9 @@ function setupSystem(ssOverride) {
 
     // 6. Ensure Drive evidence folder exists if DriveApp is available and config is blank
     var config = loadConfig(ss);
+    if (typeof syncTrustedAuthState_ === 'function') {
+      syncTrustedAuthState_(ss, config);
+    }
     if (!config.EVIDENCE_FOLDER_ID && typeof DriveApp !== 'undefined') {
       try {
         var folder = ensureEvidenceFolder_(ss, config);
@@ -376,6 +389,7 @@ function applyConfigurationValidation_(configSheet) {
     for (var i = 1; i < values.length; i++) {
       var k = String(values[i][0] || '').trim();
       if (boolKeys[k]) {
+        configSheet.getRange(i + 1, 2).setNumberFormat('@');
         configSheet.getRange(i + 1, 2).setDataValidation(boolRule);
       }
     }

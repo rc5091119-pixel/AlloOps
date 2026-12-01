@@ -28,7 +28,8 @@ var HEADERS = {
     'Notes',
     'Created_At',
     'Updated_At',
-    'Initial_Due_Date'
+    'Initial_Due_Date',
+    'Action_Window_Days'
   ],
   TASK_CYCLES: [
     'Cycle_ID',
@@ -66,7 +67,8 @@ var HEADERS = {
     'Created_At',
     'Updated_At',
     'Original_Proof_Type',
-    'Overdue_Evidence_Required'
+    'Overdue_Evidence_Required',
+    'Available_From'
   ],
   NOTIFICATION_LOG: [
     'Log_ID',
@@ -208,7 +210,8 @@ var DEFAULT_TASKS = [
     'Share daily operations update in WhatsApp group',
     '',
     '',
-    ''
+    '',
+    '1'
   ],
   [
     'TASK-002',
@@ -225,7 +228,8 @@ var DEFAULT_TASKS = [
     'Complete weekly portal task and enter Ticket ID',
     '',
     '',
-    ''
+    '',
+    '7'
   ],
   [
     'TASK-003',
@@ -242,7 +246,8 @@ var DEFAULT_TASKS = [
     'Complete bi-monthly portal task and enter Ticket ID',
     '',
     '',
-    ''
+    '',
+    '15'
   ],
   [
     'TASK-004',
@@ -259,7 +264,8 @@ var DEFAULT_TASKS = [
     'Complete monthly portal task and enter Ticket ID',
     '',
     '',
-    ''
+    '',
+    '30'
   ]
 ];
 

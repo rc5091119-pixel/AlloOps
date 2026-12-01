@@ -51,22 +51,72 @@ function isCycleOpenForEmployee(status) {
 }
 
 /**
- * Builds a new cycle object with deterministic Cycle_ID and Verification_Code.
+ * Returns effective Action_Window_Days for a task.
+ * Defaults to Recurrence_Days (and 1 for WORKING_DAILY).
  */
-function buildCycleObject(task, dueDateStr, config, isDemo) {
+function getEffectiveActionWindowDays(task) {
+  var raw = parseInt(task && task.Action_Window_Days, 10);
+  if (!isNaN(raw) && raw >= 1) return raw;
+  var recType = String((task && task.Recurrence_Type) || RECURRENCE_TYPE.INTERVAL_DAYS).trim().toUpperCase();
+  if (recType === RECURRENCE_TYPE.WORKING_DAILY) return 1;
+  var days = parseInt(task && task.Recurrence_Days, 10);
+  return (!isNaN(days) && days >= 1) ? days : 1;
+}
+
+/**
+ * Calculates Available_From (YYYY-MM-DD) for a cycle:
+ * - WORKING_DAILY: actionable on its assigned working day (Due_Date).
+ * - INTERVAL_DAYS: defaults to Recurrence_Days before Due_Date (e.g. Dec 22 - 7 = Dec 15,
+ *   Dec 31 - 15 = Dec 16, Dec 31 - 30 = Dec 1), or shorter explicit Action_Window_Days.
+ * - Clamped to never precede prevCycle's boundary date so adjacent cycles do not overlap.
+ */
+function calculateAvailableFrom(dueDateStr, task, prevCycle) {
+  var cleanDue = normalizeDateString(dueDateStr);
+  var recType = String((task && task.Recurrence_Type) || RECURRENCE_TYPE.INTERVAL_DAYS).trim().toUpperCase();
+  if (recType === RECURRENCE_TYPE.WORKING_DAILY) {
+    return cleanDue;
+  }
+
+  var windowDays = getEffectiveActionWindowDays(task);
+  var avail = windowDays <= 1 ? cleanDue : addDaysIST(cleanDue, -windowDays);
+
+  if (prevCycle) {
+    var recMode = String((task && task.Recurrence_Mode) || RECURRENCE_MODE.FIXED_SCHEDULE).trim().toUpperCase();
+    var prevAnchor = '';
+    if (recMode === RECURRENCE_MODE.COMPLETION_BASED && prevCycle.Completed_At) {
+      prevAnchor = normalizeDateString(new Date(prevCycle.Completed_At));
+    } else if (prevCycle.Due_Date) {
+      prevAnchor = normalizeDateString(prevCycle.Due_Date);
+    }
+    if (prevAnchor && avail < prevAnchor) {
+      avail = prevAnchor;
+    }
+  }
+
+  if (avail > cleanDue) {
+    avail = cleanDue;
+  }
+  return avail;
+}
+
+/**
+ * Builds a new cycle object with deterministic Cycle_ID, Verification_Code, and Available_From.
+ */
+function buildCycleObject(task, dueDateStr, config, isDemo, prevCycle) {
   var cleanDueDate = normalizeDateString(dueDateStr);
   var rawTime = (task.Deadline_Time !== undefined && task.Deadline_Time !== null && task.Deadline_Time !== '')
     ? task.Deadline_Time
     : (config.TASK_DEADLINE_TIME || '17:00');
   var deadlineTime = normalizeTimeString(rawTime, '17:00');
   var dueDt = parseDateTimeIST(cleanDueDate, deadlineTime);
-  var nowStr = formatTimestampIST(getNow(config));
+  var nowStr = formatTimestampIST(getNowForMode(config, !!isDemo));
   var periodKey = cleanDueDate;
   var cycleId = generateDeterministicCycleId(task.Task_ID, periodKey, isDemo);
   var proofType = String(task.Proof_Type || PROOF_TYPE.TICKET_ID).trim().toUpperCase();
   var verificationCode = proofType === PROOF_TYPE.EVIDENCE_REQUIRED
     ? generateVerificationCode(cycleId)
     : '';
+  var availableFrom = calculateAvailableFrom(cleanDueDate, task, prevCycle || null);
 
   return {
     Cycle_ID: cycleId,
@@ -104,7 +154,8 @@ function buildCycleObject(task, dueDateStr, config, isDemo) {
     Created_At: nowStr,
     Updated_At: nowStr,
     Original_Proof_Type: proofType,
-    Overdue_Evidence_Required: 'FALSE'
+    Overdue_Evidence_Required: 'FALSE',
+    Available_From: availableFrom
   };
 }
 
@@ -122,7 +173,7 @@ function generateCyclesForAllTasksInternal_(ss, options) {
   var config = loadConfig(ss);
   var opts = options || {};
   var isDemo = opts.isDemo !== undefined ? !!opts.isDemo : (String(config.DEMO_MODE).toUpperCase() === 'TRUE');
-  var now = getNow(config);
+  var now = getNowForMode(config, isDemo);
   var todayStr = formatDateIST(now);
 
     var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
@@ -131,8 +182,14 @@ function generateCyclesForAllTasksInternal_(ss, options) {
       throw new Error('Required sheets missing. Run setupSystem() first.');
     }
 
+    // Safely backfill/sync Available_From for existing eligible pending/upcoming cycles in this mode only
+    syncAvailableFromForEligibleCycles_(ss, opts.taskIdFilter || null, config, isDemo);
+
     var tasks = readSheetObjects(tmSheet).filter(function (t) {
-      return t.Active === true || String(t.Active).toUpperCase() === 'TRUE';
+      var active = t.Active === true || String(t.Active).toUpperCase() === 'TRUE';
+      if (!active) return false;
+      if (opts.taskIdFilter && String(t.Task_ID || '').trim() !== String(opts.taskIdFilter).trim()) return false;
+      return true;
     });
 
     var allCycles = readSheetObjects(tcSheet);
@@ -156,65 +213,106 @@ function generateCyclesForAllTasksInternal_(ss, options) {
         return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date));
       });
 
-      var nextDueDate = null;
+      var recMode = String(task.Recurrence_Mode || RECURRENCE_MODE.FIXED_SCHEDULE).trim().toUpperCase();
 
-      if (taskCycles.length === 0) {
-        // Initial cycle
-        nextDueDate = calculateNextDueDate(task, null, config);
-      } else {
-        var latest = taskCycles[taskCycles.length - 1];
-        var latestDueDate = normalizeDateString(latest.Due_Date);
-        var recMode = String(task.Recurrence_Mode || RECURRENCE_MODE.FIXED_SCHEDULE).trim().toUpperCase();
-
-        if (
-          latest.Status === CYCLE_STATUS.COMPLETED ||
-          latest.Status === CYCLE_STATUS.EVIDENCE_VERIFIED ||
-          (recMode !== RECURRENCE_MODE.COMPLETION_BASED && latest.Status === CYCLE_STATUS.EVIDENCE_SUBMITTED)
-        ) {
-          if (recMode === RECURRENCE_MODE.COMPLETION_BASED) {
-            var compDateStr = latest.Completed_At ? normalizeDateString(new Date(latest.Completed_At)) : todayStr;
-            nextDueDate = calculateNextDueDate(task, compDateStr, config);
-          } else {
-            // FIXED_SCHEDULE: advance from previous Due_Date; if completed very late, step forward to >= todayStr
-            var candidate = calculateNextDueDate(task, latestDueDate, config);
-            var guard = 0;
-            while (candidate < todayStr && guard < 100) {
-              candidate = calculateNextDueDate(task, candidate, config);
-              guard++;
-            }
-            nextDueDate = candidate;
-          }
+      if (recMode === RECURRENCE_MODE.COMPLETION_BASED) {
+        // COMPLETION_BASED: generate only initial cycle OR next cycle after COMPLETED / EVIDENCE_VERIFIED
+        var nextCbDue = null;
+        if (taskCycles.length === 0) {
+          nextCbDue = calculateNextDueDate(task, null, config);
         } else {
-          // Latest cycle is still open (PENDING / OVERDUE / EVIDENCE_REJECTED)
-          if (recMode === RECURRENCE_MODE.FIXED_SCHEDULE) {
-            var candidateOpen = calculateNextDueDate(task, latestDueDate, config);
-            // Only generate next cycle if its due date has arrived (<= todayStr)
-            if (candidateOpen <= todayStr) {
-              nextDueDate = candidateOpen;
-            }
+          var latestCb = taskCycles[taskCycles.length - 1];
+          if (latestCb.Status === CYCLE_STATUS.COMPLETED || latestCb.Status === CYCLE_STATUS.EVIDENCE_VERIFIED) {
+            var compDateStr = latestCb.Completed_At ? normalizeDateString(new Date(latestCb.Completed_At)) : todayStr;
+            nextCbDue = calculateNextDueDate(task, compDateStr, config);
           }
         }
+        if (nextCbDue) {
+          var cbId = generateDeterministicCycleId(task.Task_ID, nextCbDue, isDemo);
+          if (!existingById[cbId]) {
+            var prevCb = taskCycles.length > 0 ? taskCycles[taskCycles.length - 1] : null;
+            var newCbCycle = buildCycleObject(task, nextCbDue, config, isDemo, prevCb);
+            appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, newCbCycle);
+            existingById[cbId] = newCbCycle;
+            created.push(newCbCycle);
+            appendAuditLog(
+              ss,
+              'SYSTEM_RECURRENCE',
+              'CYCLE_CREATED',
+              'CYCLE',
+              newCbCycle.Cycle_ID,
+              { taskId: task.Task_ID, dueDate: nextCbDue, proofType: newCbCycle.Proof_Type, availableFrom: newCbCycle.Available_From },
+              isDemo,
+              config
+            );
+          }
+        }
+        return;
       }
 
-      if (nextDueDate) {
-        var candidateId = generateDeterministicCycleId(task.Task_ID, nextDueDate, isDemo);
-        if (!existingById[candidateId]) {
-          var newCycle = buildCycleObject(task, nextDueDate, config, isDemo);
-          appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, newCycle);
-          existingById[candidateId] = newCycle;
-          created.push(newCycle);
-
+      // FIXED_SCHEDULE: catch up all missed cycles up to todayStr AND maintain at least one future UPCOMING cycle
+      if (taskCycles.length === 0) {
+        var initDue = calculateNextDueDate(task, null, config);
+        var initId = generateDeterministicCycleId(task.Task_ID, initDue, isDemo);
+        if (!existingById[initId]) {
+          var initCycle = buildCycleObject(task, initDue, config, isDemo, null);
+          appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, initCycle);
+          existingById[initId] = initCycle;
+          taskCycles.push(initCycle);
+          created.push(initCycle);
           appendAuditLog(
             ss,
             'SYSTEM_RECURRENCE',
             'CYCLE_CREATED',
             'CYCLE',
-            newCycle.Cycle_ID,
-            { taskId: task.Task_ID, dueDate: nextDueDate, proofType: newCycle.Proof_Type },
+            initCycle.Cycle_ID,
+            { taskId: task.Task_ID, dueDate: initDue, proofType: initCycle.Proof_Type, availableFrom: initCycle.Available_From },
             isDemo,
             config
           );
         }
+      }
+
+      var guard = 0;
+      while (guard < 45) {
+        guard++;
+        var latest = taskCycles[taskCycles.length - 1];
+        var prevOfLatest = taskCycles.length >= 2 ? taskCycles[taskCycles.length - 2] : null;
+        var latestDueDate = normalizeDateString(latest.Due_Date);
+        var isSatisfied = (
+          latest.Status === CYCLE_STATUS.COMPLETED ||
+          latest.Status === CYCLE_STATUS.EVIDENCE_VERIFIED ||
+          latest.Status === CYCLE_STATUS.EVIDENCE_SUBMITTED
+        );
+        var isOpenUpcoming = !isSatisfied && latestDueDate > todayStr && classifyCycleForDashboard(latest, now, prevOfLatest) === 'UPCOMING';
+
+        // Stop once we have an open future UPCOMING cycle beyond any active/due-today/overdue cycles
+        if (isOpenUpcoming) {
+          break;
+        }
+
+        var candidateDue = calculateNextDueDate(task, latestDueDate, config);
+        var candidateId = generateDeterministicCycleId(task.Task_ID, candidateDue, isDemo);
+        if (existingById[candidateId]) {
+          break;
+        }
+
+        var newCycle = buildCycleObject(task, candidateDue, config, isDemo, latest);
+        appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, newCycle);
+        existingById[candidateId] = newCycle;
+        taskCycles.push(newCycle);
+        created.push(newCycle);
+
+        appendAuditLog(
+          ss,
+          'SYSTEM_RECURRENCE',
+          'CYCLE_CREATED',
+          'CYCLE',
+          newCycle.Cycle_ID,
+          { taskId: task.Task_ID, dueDate: candidateDue, proofType: newCycle.Proof_Type, availableFrom: newCycle.Available_From },
+          isDemo,
+          config
+        );
       }
     });
 
@@ -231,7 +329,7 @@ function generateCyclesForAllTasksInternal_(ss, options) {
  */
 function ensureNextCycleForTask_(ss, taskId, completedCycle, config) {
   var isDemo = String(completedCycle.Is_Demo).toUpperCase() === 'TRUE';
-  return generateCyclesForAllTasksInternal_(ss, { isDemo: isDemo });
+  return generateCyclesForAllTasksInternal_(ss, { isDemo: isDemo, taskIdFilter: taskId });
 }
 
 /**
@@ -384,6 +482,152 @@ function syncEmployeeAssignmentsInternal_(actorOverride, ssOverride, taskIdFilte
     syncedCycleIds: syncedCycleIds,
     skippedCycleIds: skippedCycleIds
   };
+}
+
+/**
+ * Authorized manager diagnostic that detects:
+ * 1) Task_Master rows with missing/invalid Employee_Email or duplicate Assigned_To names mapped to different emails
+ * 2) Task_Cycles rows whose Employee_Email / Assigned_To differs from Task_Master or is missing/invalid
+ */
+function diagnoseAssignmentMismatches() {
+  return diagnoseAssignmentMismatchesInternal_(getCurrentActorEmail(), getSpreadsheet());
+}
+
+function diagnoseAssignmentMismatchesInternal_(actorOverride, ssOverride) {
+  var ss = getSpreadsheet(ssOverride);
+  var config = getTrustedAuthConfig_(ss);
+  var actor = actorOverride || getCurrentActorEmail();
+  assertManagerAuthorized_(ss, 'DIAGNOSE_ASSIGNMENTS', actor, config);
+
+  var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
+  var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+  var tasks = tmSheet ? readSheetObjects(tmSheet) : [];
+  var cycles = tcSheet ? readSheetObjects(tcSheet) : [];
+
+  var taskMap = {};
+  var nameToEmails = {};
+  var taskIssues = [];
+
+  tasks.forEach(function (t) {
+    var tid = String(t.Task_ID || '').trim();
+    if (!tid) return;
+    taskMap[tid] = t;
+    var name = String(t.Assigned_To || '').trim();
+    var email = String(t.Employee_Email || '').trim().toLowerCase();
+    if (!email || !isValidEmail(email)) {
+      taskIssues.push({ taskId: tid, assignedTo: name, employeeEmail: email, issue: 'MISSING_OR_INVALID_EMAIL' });
+    }
+    if (name && email) {
+      if (!nameToEmails[name]) nameToEmails[name] = {};
+      nameToEmails[name][email] = true;
+    }
+  });
+
+  Object.keys(nameToEmails).forEach(function (name) {
+    var emails = Object.keys(nameToEmails[name]);
+    if (emails.length > 1) {
+      taskIssues.push({ taskId: '*', assignedTo: name, emails: emails, issue: 'NAME_MAPPED_TO_MULTIPLE_EMAILS' });
+    }
+  });
+
+  var cycleMismatches = [];
+  cycles.forEach(function (c) {
+    var tid = String(c.Task_ID || '').trim();
+    var cEmail = String(c.Employee_Email || '').trim().toLowerCase();
+    var cName = String(c.Assigned_To || '').trim();
+    var t = taskMap[tid];
+    var issue = '';
+    if (!cEmail || !isValidEmail(cEmail)) {
+      issue = 'CYCLE_MISSING_OR_INVALID_EMAIL';
+    } else if (t) {
+      var tEmail = String(t.Employee_Email || '').trim().toLowerCase();
+      var tName = String(t.Assigned_To || '').trim();
+      if (cEmail !== tEmail) {
+        issue = 'CYCLE_EMAIL_DIFFERS_FROM_TASK_MASTER';
+      } else if (cName !== tName) {
+        issue = 'CYCLE_NAME_DIFFERS_FROM_TASK_MASTER';
+      }
+    }
+    if (issue) {
+      cycleMismatches.push({
+        cycleId: c.Cycle_ID,
+        taskId: tid,
+        status: c.Status,
+        cycleAssignedTo: cName,
+        cycleEmail: cEmail,
+        taskAssignedTo: t ? String(t.Assigned_To || '').trim() : '',
+        taskEmail: t ? String(t.Employee_Email || '').trim().toLowerCase() : '',
+        issue: issue
+      });
+    }
+  });
+
+  return {
+    ok: true,
+    taskIssues: taskIssues,
+    cycleMismatches: cycleMismatches
+  };
+}
+
+/**
+ * Explicitly authorized and audited single-cycle ownership reassignment for
+ * existing obligations (e.g. historical escalated/overdue cycles needing repair).
+ * Preserves COMPLETED and EVIDENCE_VERIFIED records unless they are open.
+ */
+function reassignCycleOwnership(cycleId, newAssignedTo, newEmployeeEmail, reason) {
+  return withScriptLock(function () {
+    return reassignCycleOwnershipInternal_(cycleId, newAssignedTo, newEmployeeEmail, reason, getCurrentActorEmail(), getSpreadsheet());
+  });
+}
+
+function reassignCycleOwnershipInternal_(cycleId, newAssignedTo, newEmployeeEmail, reason, actorOverride, ssOverride) {
+  var ss = getSpreadsheet(ssOverride);
+  var config = getTrustedAuthConfig_(ss);
+  var actor = actorOverride || getCurrentActorEmail();
+  assertManagerAuthorized_(ss, 'REASSIGN_CYCLE:' + cycleId, actor, config);
+
+  var cleanEmail = String(newEmployeeEmail || '').trim();
+  var cleanName = String(newAssignedTo || '').trim();
+  if (!cleanName) throw new Error('Assigned_To name is required.');
+  if (!isValidEmail(cleanEmail)) throw new Error('Valid Employee_Email is required.');
+
+  var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+  var cycle = findCycleById_(tcSheet, cycleId);
+  if (!cycle) throw new Error('Cycle not found: ' + cycleId);
+
+  if (cycle.Status === CYCLE_STATUS.COMPLETED || cycle.Status === CYCLE_STATUS.EVIDENCE_VERIFIED) {
+    throw new Error('Cannot reassign completed/verified cycle ' + cycleId + '.');
+  }
+
+  var oldName = cycle.Assigned_To;
+  var oldEmail = cycle.Employee_Email;
+  var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
+
+  cycle.Assigned_To = cleanName;
+  cycle.Employee_Email = cleanEmail;
+  cycle.Updated_At = formatTimestampIST(getNow(config));
+  writeSheetRowByIndex(tcSheet, HEADERS.TASK_CYCLES, cycle._rowIndex, cycle);
+
+  appendAuditLog(
+    ss,
+    actor,
+    'CYCLE_OWNERSHIP_REASSIGNED',
+    'CYCLE',
+    cycleId,
+    {
+      oldAssignedTo: oldName,
+      newAssignedTo: cleanName,
+      oldEmail: oldEmail,
+      newEmail: cleanEmail,
+      reason: String(reason || 'Manager reassignment')
+    },
+    isDemo,
+    config
+  );
+
+  if (typeof refreshEmployeeDashboard === 'function') refreshEmployeeDashboard(ss);
+  if (typeof refreshManagerDashboard === 'function') refreshManagerDashboard(ss);
+  return { ok: true, cycleId: cycleId, assignedTo: cleanName, employeeEmail: cleanEmail };
 }
 
 /**
@@ -749,6 +993,9 @@ function syncRecurrenceConfigChangesInternal_(actorOverride, ssOverride, taskIdF
     for (var i = 0; i < groupCycles.length; i++) {
       var cycle = groupCycles[i];
       var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
+      var cycleNow = getNowForMode(config, isDemo);
+      var cycleTodayStr = formatDateIST(cycleNow);
+      var cycleNowStr = formatTimestampIST(cycleNow);
       var curDueDate = normalizeDateString(cycle.Due_Date);
 
       var hasActivity = !!(
@@ -764,7 +1011,7 @@ function syncRecurrenceConfigChangesInternal_(actorOverride, ssOverride, taskIdF
 
       var isEligibleFuturePending =
         cycle.Status === CYCLE_STATUS.PENDING &&
-        curDueDate > todayStr &&
+        curDueDate > cycleTodayStr &&
         !hasActivity &&
         !isAlertedOrEscalated;
 
@@ -797,7 +1044,11 @@ function syncRecurrenceConfigChangesInternal_(actorOverride, ssOverride, taskIdF
         ? formatTimestampIST(cycle.Due_Timestamp)
         : String(cycle.Due_Timestamp || '').trim();
 
-      if (newDueDate === curDueDate && newDueTs === curDueTs) {
+      var prevForSync = i > 0 ? groupCycles[i - 1] : null;
+      var newAvailFrom = calculateAvailableFrom(newDueDate, task, prevForSync);
+      var curAvailFrom = normalizeDateString(cycle.Available_From);
+
+      if (newDueDate === curDueDate && newDueTs === curDueTs && newAvailFrom === curAvailFrom) {
         continue;
       }
 
@@ -825,6 +1076,7 @@ function syncRecurrenceConfigChangesInternal_(actorOverride, ssOverride, taskIdF
       cycle.Period_Key = newDueDate;
       cycle.Due_Date = newDueDate;
       cycle.Due_Timestamp = newDueTs;
+      cycle.Available_From = newAvailFrom;
       if (cycle.Verification_Code) {
         cycle.Verification_Code = generateVerificationCode(newCycleId);
       }
@@ -867,9 +1119,75 @@ function syncRecurrenceConfigChangesInternal_(actorOverride, ssOverride, taskIdF
   };
 }
 
+/**
+ * Safely synchronizes Available_From on eligible existing PENDING cycles (not yet overdue,
+ * not completed/submitted/verified/escalated/alerted) using the current task action window
+ * and previous cycle boundary.
+ */
+function syncAvailableFromForEligibleCycles_(ss, taskIdFilter, configOverride, isDemoFilter) {
+  var config = configOverride || loadConfig(ss);
+  var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
+  var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+  if (!tmSheet || !tcSheet) return { updatedCount: 0, updatedCycleIds: [] };
+
+  var tasks = readSheetObjects(tmSheet);
+  var taskMap = {};
+  tasks.forEach(function (t) {
+    if (t.Task_ID) taskMap[t.Task_ID] = t;
+  });
+
+  var allCycles = readSheetObjects(tcSheet);
+  var prevCycleById = buildPrevCycleMap(allCycles);
+  var updatedIds = [];
+
+  allCycles.forEach(function (c) {
+    if (taskIdFilter && c.Task_ID !== taskIdFilter) return;
+    var isDemo = String(c.Is_Demo).toUpperCase() === 'TRUE';
+    if (isDemoFilter !== undefined && isDemoFilter !== null && isDemo !== !!isDemoFilter) return;
+    if (c.Status !== CYCLE_STATUS.PENDING) return;
+    if (c.Evidence_Review_Status === EVIDENCE_REVIEW_STATUS.PENDING || c.Evidence_Review_Status === EVIDENCE_REVIEW_STATUS.APPROVED) return;
+    if (String(c.Leadership_Escalated).toUpperCase() === 'TRUE') return;
+    if (String(c.Manager_Alert_Sent).toUpperCase() === 'TRUE') return;
+
+    var cycleNow = getNowForMode(config, isDemo);
+    var cycleNowMs = cycleNow.getTime();
+    if (c.Due_Timestamp) {
+      var dueDt = new Date(c.Due_Timestamp);
+      if (!isNaN(dueDt.getTime()) && cycleNowMs > dueDt.getTime()) return;
+    }
+
+    var task = taskMap[c.Task_ID];
+    if (!task) return;
+
+    var expectedAvail = calculateAvailableFrom(c.Due_Date, task, prevCycleById[c.Cycle_ID] || null);
+    var currentAvail = normalizeDateString(c.Available_From);
+    if (currentAvail !== expectedAvail) {
+      c.Available_From = expectedAvail;
+      c.Updated_At = formatTimestampIST(cycleNow);
+      writeSheetRowByIndex(tcSheet, HEADERS.TASK_CYCLES, c._rowIndex, c);
+      updatedIds.push(c.Cycle_ID);
+      appendAuditLog(
+        ss,
+        'SYSTEM_RECURRENCE',
+        'CYCLE_AVAILABLE_FROM_SYNCED',
+        'CYCLE',
+        c.Cycle_ID,
+        { taskId: c.Task_ID, oldAvailableFrom: currentAvail || '', newAvailableFrom: expectedAvail },
+        isDemo,
+        config
+      );
+    }
+  });
+
+  return { updatedCount: updatedIds.length, updatedCycleIds: updatedIds };
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     calculateNextDueDate: calculateNextDueDate,
+    getEffectiveActionWindowDays: getEffectiveActionWindowDays,
+    calculateAvailableFrom: calculateAvailableFrom,
+    syncAvailableFromForEligibleCycles_: syncAvailableFromForEligibleCycles_,
     isCycleSatisfiedForRecurrence: isCycleSatisfiedForRecurrence,
     isCycleOpenForEmployee: isCycleOpenForEmployee,
     buildCycleObject: buildCycleObject,
@@ -878,6 +1196,10 @@ if (typeof module !== 'undefined') {
     ensureNextCycleForTask_: ensureNextCycleForTask_,
     syncEmployeeAssignments: syncEmployeeAssignments,
     syncEmployeeAssignmentsInternal_: syncEmployeeAssignmentsInternal_,
+    diagnoseAssignmentMismatches: diagnoseAssignmentMismatches,
+    diagnoseAssignmentMismatchesInternal_: diagnoseAssignmentMismatchesInternal_,
+    reassignCycleOwnership: reassignCycleOwnership,
+    reassignCycleOwnershipInternal_: reassignCycleOwnershipInternal_,
     syncProofTypeChanges: syncProofTypeChanges,
     syncProofTypeChangesInternal_: syncProofTypeChangesInternal_,
     syncRecurrenceConfigChanges: syncRecurrenceConfigChanges,

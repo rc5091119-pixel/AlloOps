@@ -141,38 +141,136 @@ function handleSheetEdit(e, ssOverride) {
 
   // Configuration sheet protection & policy audit (Config_Value = col 2)
   if (sheet.getName() === SHEETS.CONFIGURATION) {
-    if (row >= 2) {
-      var cfgKey = String(sheet.getRange(row, 1).getValue() || '').trim();
-      var cfgSnapshot = loadConfig(ss);
-      try {
-        assertManagerAuthorized_(ss, 'CONFIGURATION:' + cfgKey, getCurrentActorEmail(), cfgSnapshot);
-        if (cfgKey === 'REQUIRE_EVIDENCE_ON_OVERDUE' && col === 2) {
-          var rawPolicy = String(e.range.getValue() || '').trim().toUpperCase();
-          if (rawPolicy !== 'TRUE' && rawPolicy !== 'FALSE') {
-            throw new Error('REQUIRE_EVIDENCE_ON_OVERDUE must be TRUE or FALSE.');
-          }
-          e.range.setValue(rawPolicy);
-          appendAuditLog(
-            ss,
-            getCurrentActorEmail(),
-            'CONFIG_POLICY_CHANGED',
-            'CONFIGURATION',
-            cfgKey,
-            { oldValue: e.oldValue !== undefined ? String(e.oldValue) : '', newValue: rawPolicy },
-            String(cfgSnapshot.DEMO_MODE).toUpperCase() === 'TRUE',
-            cfgSnapshot
-          );
-          refreshEmployeeDashboard(ss);
-          refreshManagerDashboard(ss);
-        }
-      } catch (cfgErr) {
-        if (e.oldValue !== undefined) {
-          e.range.setValue(e.oldValue);
-        } else {
-          e.range.setValue('');
-        }
-        toastSafe_(ss, cfgErr.message || String(cfgErr), 'AlloOps Configuration Reverted');
+    var cfgStartRow = e.range.getRow();
+    var cfgEndRow = e.range.getLastRow ? e.range.getLastRow() : cfgStartRow;
+    var cfgStartCol = e.range.getColumn();
+    var cfgEndCol = e.range.getLastColumn ? e.range.getLastColumn() : cfgStartCol;
+    if (cfgEndRow < 2) return;
+    if (cfgStartRow < 2) cfgStartRow = 2;
+
+    var cfgSnapshot = loadConfig(ss);
+    var trustedAuthCfg = getTrustedAuthConfig_(ss, cfgSnapshot);
+    var cfgActor = getCurrentActorEmail();
+    var singleCell = (cfgStartRow === cfgEndRow && cfgStartCol === cfgEndCol);
+    var primaryKey = String(sheet.getRange(cfgStartRow, 1).getValue() || '').trim();
+
+    // If ScriptProperties wasn't initialized yet and this is a single-cell edit with oldValue,
+    // use oldValue as the pre-edit auth baseline so self-promotion is still blocked.
+    if (!getScriptProp_('ALLOOPS_TRUSTED_AUTH_STATE') && singleCell && cfgStartCol === 2 && e.oldValue !== undefined) {
+      if (primaryKey === 'MANAGER_EMAIL' || primaryKey === 'LEADERSHIP_EMAILS' || primaryKey === 'ALLOW_UNAUTHENTICATED_EDIT_FALLBACK') {
+        trustedAuthCfg[primaryKey] = String(e.oldValue);
       }
+    }
+
+    var boolConfigKeys = {
+      REQUIRE_EVIDENCE_ON_OVERDUE: true,
+      DRY_RUN_MODE: true,
+      DEMO_MODE: true,
+      ALLOW_UNAUTHENTICATED_EDIT_FALLBACK: true
+    };
+    var protectedAuthKeys = {
+      MANAGER_EMAIL: true,
+      LEADERSHIP_EMAILS: true,
+      ALLOW_UNAUTHENTICATED_EDIT_FALLBACK: true
+    };
+
+    try {
+      assertManagerAuthorized_(ss, 'CONFIGURATION:' + (primaryKey || 'MULTI'), cfgActor, trustedAuthCfg);
+
+      var needsDashboardRefresh = false;
+      var touchedAuthKey = false;
+
+      for (var r = cfgStartRow; r <= cfgEndRow; r++) {
+        var k = String(sheet.getRange(r, 1).getValue() || '').trim();
+        if (!k) continue;
+        // Prevent renaming Config_Key (col 1) for protected auth keys
+        if (cfgStartCol === 1 && protectedAuthKeys[k]) {
+          throw new Error('Cannot rename protected configuration key: ' + k);
+        }
+        if (cfgStartCol <= 2 && cfgEndCol >= 2) {
+          var cellRange = sheet.getRange(r, 2);
+          var rawCellVal = cellRange.getValue();
+          if (boolConfigKeys[k]) {
+            var normBool = normalizeBooleanConfigString(rawCellVal);
+            if (normBool === null) {
+              throw new Error(k + ' must be TRUE or FALSE.');
+            }
+            cellRange.setNumberFormat('@');
+            cellRange.setValue(normBool);
+            appendAuditLog(
+              ss,
+              cfgActor,
+              'CONFIG_POLICY_CHANGED',
+              'CONFIGURATION',
+              k,
+              { oldValue: (singleCell && e.oldValue !== undefined) ? String(e.oldValue) : '', newValue: normBool },
+              parseBooleanConfig(cfgSnapshot.DEMO_MODE, false),
+              trustedAuthCfg
+            );
+            if (k === 'REQUIRE_EVIDENCE_ON_OVERDUE' || k === 'DEMO_MODE') {
+              needsDashboardRefresh = true;
+            }
+          } else if (k === 'MANAGER_EMAIL') {
+            var mgrEmail = String(rawCellVal || '').trim();
+            if (!isValidEmail(mgrEmail)) {
+              throw new Error('MANAGER_EMAIL must be a valid email address.');
+            }
+            appendAuditLog(
+              ss,
+              cfgActor,
+              'CONFIG_AUTH_CHANGED',
+              'CONFIGURATION',
+              k,
+              { oldValue: trustedAuthCfg.MANAGER_EMAIL || '', newValue: mgrEmail },
+              parseBooleanConfig(cfgSnapshot.DEMO_MODE, false),
+              trustedAuthCfg
+            );
+          } else if (k === 'LEADERSHIP_EMAILS') {
+            var rawLead = String(rawCellVal || '').trim();
+            if (rawLead && parseEmailList(rawLead).length === 0) {
+              throw new Error('LEADERSHIP_EMAILS must contain valid comma-separated email addresses.');
+            }
+            appendAuditLog(
+              ss,
+              cfgActor,
+              'CONFIG_AUTH_CHANGED',
+              'CONFIGURATION',
+              k,
+              { oldValue: trustedAuthCfg.LEADERSHIP_EMAILS || '', newValue: rawLead },
+              parseBooleanConfig(cfgSnapshot.DEMO_MODE, false),
+              trustedAuthCfg
+            );
+          }
+          if (protectedAuthKeys[k]) {
+            touchedAuthKey = true;
+          }
+        }
+      }
+
+      if (touchedAuthKey) {
+        syncTrustedAuthState_(ss);
+      }
+      if (needsDashboardRefresh) {
+        refreshEmployeeDashboard(ss);
+        refreshManagerDashboard(ss);
+      }
+    } catch (cfgErr) {
+      if (singleCell && e.oldValue !== undefined) {
+        e.range.setValue(e.oldValue);
+      } else {
+        // Multi-cell paste or missing oldValue: restore protected auth keys from trustedAuthCfg and clear pasted values
+        if (e.range && e.range.clearContent && cfgStartCol === 2) {
+          e.range.clearContent();
+        }
+        setConfigValue(ss, 'MANAGER_EMAIL', trustedAuthCfg.MANAGER_EMAIL || '');
+        setConfigValue(ss, 'LEADERSHIP_EMAILS', trustedAuthCfg.LEADERSHIP_EMAILS || '');
+        setConfigValue(
+          ss,
+          'ALLOW_UNAUTHENTICATED_EDIT_FALLBACK',
+          normalizeBooleanConfigString(trustedAuthCfg.ALLOW_UNAUTHENTICATED_EDIT_FALLBACK) || 'FALSE'
+        );
+      }
+      toastSafe_(ss, cfgErr.message || String(cfgErr), 'AlloOps Configuration Reverted');
     }
     return;
   }
@@ -216,8 +314,8 @@ function handleSheetEdit(e, ssOverride) {
         return;
       }
 
-      // Only columns 1..12 and 15 (Initial_Due_Date) are editable task attributes
-      if (startCol > 12 && !(startCol <= 15 && endCol >= 15)) return;
+      // Only columns 1..12, 15 (Initial_Due_Date), and 16 (Action_Window_Days) are editable task attributes
+      if (startCol > 12 && !(startCol <= 16 && endCol >= 15)) return;
 
       // Validate Initial_Due_Date (col 15) if edited
       if (startCol <= 15 && endCol >= 15) {
@@ -227,6 +325,19 @@ function handleSheetEdit(e, ssOverride) {
             var normInitDue = normalizeDateString(rawInitDue);
             if (!/^\d{4}-\d{2}-\d{2}$/.test(normInitDue)) {
               throw new Error('Invalid Initial_Due_Date "' + rawInitDue + '". Expected YYYY-MM-DD date.');
+            }
+          }
+        }
+      }
+
+      // Validate Action_Window_Days (col 16) if edited
+      if (startCol <= 16 && endCol >= 16) {
+        for (var wr = startRow; wr <= endRow; wr++) {
+          var rawWin = sheet.getRange(wr, 16).getValue();
+          if (rawWin !== '' && rawWin !== null && rawWin !== undefined) {
+            var winInt = parseInt(rawWin, 10);
+            if (isNaN(winInt) || winInt < 1 || String(rawWin).trim() !== String(winInt)) {
+              throw new Error('Invalid Action_Window_Days "' + rawWin + '". Must be a positive integer >= 1.');
             }
           }
         }
@@ -279,7 +390,7 @@ function handleSheetEdit(e, ssOverride) {
           });
           toastSafe_(ss, 'Synced Proof_Type on ' + proofSync.syncedCount + ' pending cycle(s) for ' + taskId + '.', 'AlloOps Proof Type Sync');
         }
-        if ((startCol <= 7 && endCol >= 5) || (startCol <= 10 && endCol >= 10) || (startCol <= 15 && endCol >= 15)) {
+        if ((startCol <= 7 && endCol >= 5) || (startCol <= 10 && endCol >= 10) || (startCol <= 16 && endCol >= 15)) {
           var recSync = withScriptLock(function () {
             return syncRecurrenceConfigChangesInternal_(tmActor, ss, taskId);
           });
@@ -303,9 +414,26 @@ function handleSheetEdit(e, ssOverride) {
 
   if (sheet.getName() !== SHEETS.EMPLOYEE_DASHBOARD) return;
 
-  // Filter dropdown changed
+  // Shared dashboard filter dropdown (Manager-only; employees use Employee Action Sidebar)
   if (row === 2 && col === 2) {
-    refreshEmployeeDashboard(ss);
+    var filterConfig = loadConfig(ss);
+    var filterActor = getCurrentActorEmail();
+    try {
+      assertManagerAuthorized_(ss, 'EMPLOYEE_DASHBOARD_FILTER', filterActor, filterConfig);
+      refreshEmployeeDashboard(ss);
+    } catch (filterErr) {
+      var prevFilter = (e && e.oldValue !== undefined && e.oldValue !== null && String(e.oldValue).trim() !== '')
+        ? String(e.oldValue)
+        : 'ALL';
+      if (e && e.range && e.range.setValue) {
+        e.range.setValue(prevFilter);
+      }
+      toastSafe_(
+        ss,
+        'Shared Employee_Dashboard filter is restricted to Managers. Use AlloOps > Employee Action Sidebar for your personal task view.',
+        'AlloOps Filter Restricted'
+      );
+    }
     return;
   }
 
@@ -371,6 +499,8 @@ function scheduledGenerateCycles(e) {
  * Installs idempotent time-driven triggers for SLA monitoring (15 min) and cycle generation (daily).
  */
 function installTriggers() {
+  var ss = getSpreadsheet();
+  assertManagerAuthorized_(ss, 'INSTALL_TRIGGERS', getCurrentActorEmail(), getTrustedAuthConfig_(ss));
   if (typeof ScriptApp === 'undefined') return { ok: false, message: 'ScriptApp unavailable' };
   removeTriggers();
 
@@ -412,11 +542,12 @@ function removeTriggers() {
  */
 function setDailyCompletionMethod(method, ssOverride) {
   return withScriptLock(function () {
+    var ss = getSpreadsheet(ssOverride);
+    assertManagerAuthorized_(ss, 'SET_DAILY_COMPLETION_METHOD', getCurrentActorEmail(), getTrustedAuthConfig_(ss));
     var clean = String(method || '').trim().toUpperCase();
     if (clean !== PROOF_TYPE.SELF_CONFIRMATION && clean !== PROOF_TYPE.EVIDENCE_REQUIRED) {
       throw new Error('Invalid daily completion method: ' + clean);
     }
-    var ss = getSpreadsheet(ssOverride);
     setConfigValue(ss, 'DAILY_COMPLETION_METHOD', clean);
 
     var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
@@ -453,6 +584,7 @@ function setDailyCompletionMethod(method, ssOverride) {
 
 function enableDemoMode(simulatedNowIso, ssOverride) {
   var ss = getSpreadsheet(ssOverride);
+  assertManagerAuthorized_(ss, 'ENABLE_DEMO_MODE', getCurrentActorEmail(), getTrustedAuthConfig_(ss));
   setConfigValue(ss, 'DEMO_MODE', 'TRUE');
   setConfigValue(ss, 'DRY_RUN_MODE', 'TRUE');
   if (simulatedNowIso) {
@@ -468,6 +600,7 @@ function enableDemoMode(simulatedNowIso, ssOverride) {
 
 function disableDemoMode(ssOverride) {
   var ss = getSpreadsheet(ssOverride);
+  assertManagerAuthorized_(ss, 'DISABLE_DEMO_MODE', getCurrentActorEmail(), getTrustedAuthConfig_(ss));
   setConfigValue(ss, 'DEMO_MODE', 'FALSE');
   setConfigValue(ss, 'DEMO_SIMULATED_NOW', '');
   refreshEmployeeDashboard(ss);
@@ -507,6 +640,7 @@ function seedDemoScenario(ssOverride) {
 function resetDemoData(ssOverride) {
   return withScriptLock(function () {
     var ss = getSpreadsheet(ssOverride);
+    assertManagerAuthorized_(ss, 'RESET_DEMO_DATA', getCurrentActorEmail(), getTrustedAuthConfig_(ss));
     [SHEETS.TASK_CYCLES, SHEETS.NOTIFICATION_LOG, SHEETS.AUDIT_LOG].forEach(function (sheetName) {
       var sheet = ss.getSheetByName(sheetName);
       if (!sheet || sheet.getLastRow() <= 1) return;

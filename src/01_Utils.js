@@ -221,6 +221,16 @@ function getNow(config) {
 }
 
 /**
+ * Returns the clock for a specific cycle mode:
+ * - isDemo=true: honors DEMO_SIMULATED_NOW when DEMO_MODE=TRUE.
+ * - isDemo=false: ALWAYS uses the real system clock (never DEMO_SIMULATED_NOW).
+ */
+function getNowForMode(config, isDemo) {
+  if (!isDemo) return new Date();
+  return getNow(config);
+}
+
+/**
  * Gets the active Spreadsheet (allows injection for tests).
  */
 function getSpreadsheet(ssOverride) {
@@ -228,6 +238,32 @@ function getSpreadsheet(ssOverride) {
     return ssOverride;
   }
   return SpreadsheetApp.getActiveSpreadsheet();
+}
+
+/**
+ * Normalizes a Google Sheets boolean cell (Boolean true/false or string 'TRUE'/'FALSE')
+ * into 'TRUE' or 'FALSE', or returns null if invalid. Avoids falsy `val || ''` bugs.
+ */
+function normalizeBooleanConfigString(val) {
+  if (val === true) return 'TRUE';
+  if (val === false) return 'FALSE';
+  if (typeof val === 'string') {
+    var upper = val.trim().toUpperCase();
+    if (upper === 'TRUE') return 'TRUE';
+    if (upper === 'FALSE') return 'FALSE';
+  }
+  return null;
+}
+
+/**
+ * Centralized boolean configuration parser.
+ * Handles Boolean true/false and string 'TRUE'/'FALSE' without falsy fallback bugs.
+ */
+function parseBooleanConfig(val, defaultBool) {
+  var norm = normalizeBooleanConfigString(val);
+  if (norm === 'TRUE') return true;
+  if (norm === 'FALSE') return false;
+  return !!defaultBool;
 }
 
 /**
@@ -255,6 +291,8 @@ function loadConfig(ss) {
         } else {
           config[k] = formatTimestampIST(rawVal);
         }
+      } else if (typeof rawVal === 'boolean') {
+        config[k] = rawVal ? 'TRUE' : 'FALSE';
       } else {
         config[k] = rawVal === null || rawVal === undefined ? '' : String(rawVal).trim();
       }
@@ -272,16 +310,63 @@ function setConfigValue(ss, key, value, description) {
   if (!sheet) throw new Error('Configuration sheet not found. Run setupSystem() first.');
 
   var values = sheet.getDataRange().getValues();
+  var updated = false;
   for (var i = 1; i < values.length; i++) {
     if (String(values[i][0] || '').trim() === key) {
       sheet.getRange(i + 1, 2).setValue(String(value));
       if (description !== undefined) {
         sheet.getRange(i + 1, 3).setValue(String(description));
       }
-      return;
+      updated = true;
+      break;
     }
   }
-  sheet.appendRow([key, String(value), description || '']);
+  if (!updated) {
+    sheet.appendRow([key, String(value), description || '']);
+  }
+  if (key === 'MANAGER_EMAIL' || key === 'LEADERSHIP_EMAILS' || key === 'ALLOW_UNAUTHENTICATED_EDIT_FALLBACK') {
+    syncTrustedAuthState_(spreadsheet);
+  }
+}
+
+/**
+ * Persists the trusted authorization configuration in ScriptProperties so
+ * unauthorized Configuration sheet edits (including multi-cell pastes) cannot
+ * self-promote before handleSheetEdit() runs.
+ */
+function syncTrustedAuthState_(ss, configOverride) {
+  var cfg = configOverride || loadConfig(ss);
+  var state = {
+    MANAGER_EMAIL: String(cfg.MANAGER_EMAIL || '').trim(),
+    LEADERSHIP_EMAILS: String(cfg.LEADERSHIP_EMAILS || '').trim(),
+    ALLOW_UNAUTHENTICATED_EDIT_FALLBACK: normalizeBooleanConfigString(cfg.ALLOW_UNAUTHENTICATED_EDIT_FALLBACK) || 'FALSE'
+  };
+  setScriptProp_('ALLOOPS_TRUSTED_AUTH_STATE', JSON.stringify(state));
+  return state;
+}
+
+/**
+ * Returns a config object whose authorization keys are overlaid from the
+ * trusted pre-edit ScriptProperties snapshot (if initialized).
+ */
+function getTrustedAuthConfig_(ss, fallbackConfig) {
+  var base = fallbackConfig || loadConfig(ss);
+  var copy = {};
+  Object.keys(base).forEach(function (k) { copy[k] = base[k]; });
+  var raw = getScriptProp_('ALLOOPS_TRUSTED_AUTH_STATE');
+  if (raw) {
+    try {
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        if (parsed.MANAGER_EMAIL !== undefined) copy.MANAGER_EMAIL = parsed.MANAGER_EMAIL;
+        if (parsed.LEADERSHIP_EMAILS !== undefined) copy.LEADERSHIP_EMAILS = parsed.LEADERSHIP_EMAILS;
+        if (parsed.ALLOW_UNAUTHENTICATED_EDIT_FALLBACK !== undefined) {
+          copy.ALLOW_UNAUTHENTICATED_EDIT_FALLBACK = parsed.ALLOW_UNAUTHENTICATED_EDIT_FALLBACK;
+        }
+      }
+    } catch (e) {}
+  }
+  return copy;
 }
 
 /**
@@ -509,10 +594,98 @@ function parseEmailList(raw) {
 }
 
 /**
- * Shared timezone-aware (Asia/Kolkata) cycle classifier for Employee & Manager dashboards.
- * Returns: 'COMPLETED' | 'EVIDENCE_PENDING' | 'OVERDUE' | 'DUE_TODAY' | 'UPCOMING'
+ * Groups cycles by (Task_ID, Is_Demo), sorts chronologically by Due_Date,
+ * and returns a map of { [Cycle_ID]: immediatelyPrecedingCycle }.
  */
-function classifyCycleForDashboard(cycle, todayStr) {
+function buildPrevCycleMap(cycles) {
+  var groups = {};
+  (cycles || []).forEach(function (c) {
+    if (!c || !c.Task_ID || !c.Cycle_ID) return;
+    var key = String(c.Task_ID) + '|' + (String(c.Is_Demo).toUpperCase() === 'TRUE' ? 'DEMO' : 'LIVE');
+    if (!groups[key]) groups[key] = [];
+    groups[key].push(c);
+  });
+
+  var prevMap = {};
+  Object.keys(groups).forEach(function (k) {
+    var list = groups[k].slice().sort(function (a, b) {
+      return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date));
+    });
+    for (var i = 1; i < list.length; i++) {
+      prevMap[list[i].Cycle_ID] = list[i - 1];
+    }
+  });
+  return prevMap;
+}
+
+/**
+ * Returns the exact epoch ms at which `cycle` becomes actionable.
+ * Prevents adjacent cycles from overlapping on boundary days by starting
+ * strictly after `prevCycle.Due_Timestamp` (or `prevCycle.Completed_At`)
+ * whenever `Available_From` equals the previous cycle's boundary date.
+ */
+function getCycleActionWindowStartMs(cycle, prevCycle) {
+  var dueDate = normalizeDateString(cycle && cycle.Due_Date);
+  var availFrom = normalizeDateString(cycle && cycle.Available_From) || dueDate;
+  if (!availFrom) return null;
+
+  var startMs = parseDateTimeIST(availFrom, '00:00').getTime();
+  if (prevCycle) {
+    var prevDueDate = normalizeDateString(prevCycle.Due_Date);
+    if (prevDueDate && prevDueDate === availFrom && prevCycle.Due_Timestamp) {
+      var prevDueDt = new Date(prevCycle.Due_Timestamp);
+      if (!isNaN(prevDueDt.getTime())) {
+        var afterPrevDue = prevDueDt.getTime() + 1;
+        if (afterPrevDue > startMs) startMs = afterPrevDue;
+      }
+    } else if (prevCycle.Completed_At) {
+      var prevCompDt = new Date(prevCycle.Completed_At);
+      if (!isNaN(prevCompDt.getTime()) && formatDateIST(prevCompDt) === availFrom) {
+        var afterComp = prevCompDt.getTime() + 1;
+        if (afterComp > startMs) startMs = afterComp;
+      }
+    }
+  }
+  return startMs;
+}
+
+/**
+ * Resets content, formatting, data validations, checkboxes, and conditional formatting
+ * on a dashboard sheet before rebuilding dynamic sections (prevents stale dark-blue
+ * headers or white-on-light text when section row positions shift).
+ */
+function resetDashboardSheetPresentation_(sheet, rowCount, colCount) {
+  if (!sheet) return;
+  var rows = Math.max(rowCount || 1, sheet.getLastRow ? sheet.getLastRow() : 1, 50);
+  var cols = Math.max(colCount || 1, 1);
+  var fullRange = sheet.getRange(1, 1, rows, cols);
+  if (fullRange.clearContent) fullRange.clearContent();
+  if (fullRange.clearDataValidations) fullRange.clearDataValidations();
+  if (fullRange.removeCheckboxes) {
+    try { fullRange.removeCheckboxes(); } catch (e) {}
+  }
+  if (fullRange.clearFormat) {
+    try { fullRange.clearFormat(); } catch (e) {}
+  }
+  try {
+    fullRange
+      .setBackground('#FFFFFF')
+      .setFontColor('#202124')
+      .setFontWeight('normal')
+      .setFontStyle('normal')
+      .setFontSize(10);
+  } catch (e) {}
+  if (sheet.clearConditionalFormatRules) {
+    try { sheet.clearConditionalFormatRules(); } catch (e) {}
+  }
+}
+
+/**
+ * Shared timezone-aware (Asia/Kolkata) cycle classifier for Employee & Manager dashboards.
+ * Accepts either a Date (exact deadline/boundary comparison) or a YYYY-MM-DD string.
+ * Returns: 'COMPLETED' | 'EVIDENCE_PENDING' | 'OVERDUE' | 'DUE_TODAY' | 'PENDING' | 'UPCOMING'
+ */
+function classifyCycleForDashboard(cycle, nowOrTodayStr, prevCycle) {
   var status = String((cycle && cycle.Status) || '').trim();
   if (status === CYCLE_STATUS.COMPLETED || status === CYCLE_STATUS.EVIDENCE_VERIFIED) {
     return 'COMPLETED';
@@ -523,11 +696,38 @@ function classifyCycleForDashboard(cycle, todayStr) {
   if (status === CYCLE_STATUS.OVERDUE || status === CYCLE_STATUS.EVIDENCE_REJECTED) {
     return 'OVERDUE';
   }
+
+  var todayStr = '';
+  var nowMs = null;
+  if (nowOrTodayStr instanceof Date && !isNaN(nowOrTodayStr.getTime())) {
+    todayStr = formatDateIST(nowOrTodayStr);
+    nowMs = nowOrTodayStr.getTime();
+  } else {
+    todayStr = normalizeDateString(nowOrTodayStr) || String(nowOrTodayStr || '').trim();
+  }
+
+  if (nowMs !== null && cycle && cycle.Due_Timestamp) {
+    var dueDt = new Date(cycle.Due_Timestamp);
+    if (!isNaN(dueDt.getTime()) && nowMs > dueDt.getTime()) {
+      return 'OVERDUE';
+    }
+  }
+
   var dueDate = normalizeDateString(cycle && cycle.Due_Date);
-  if (dueDate && todayStr && dueDate > todayStr) {
+  var availFrom = normalizeDateString(cycle && cycle.Available_From) || dueDate;
+  if (nowMs !== null) {
+    var winStartMs = getCycleActionWindowStartMs(cycle, prevCycle);
+    if (winStartMs !== null && nowMs < winStartMs) {
+      return 'UPCOMING';
+    }
+  } else if (availFrom && todayStr && todayStr < availFrom) {
     return 'UPCOMING';
   }
-  return 'DUE_TODAY';
+
+  if (dueDate && todayStr && dueDate <= todayStr) {
+    return 'DUE_TODAY';
+  }
+  return 'PENDING';
 }
 
 /**
@@ -538,12 +738,8 @@ function classifyCycleForDashboard(cycle, todayStr) {
 function resolveEffectiveProofRequirement(cycle, config, nowDate) {
   var storedProof = String((cycle && cycle.Proof_Type) || '').trim().toUpperCase();
   var originalProof = String((cycle && (cycle.Original_Proof_Type || cycle.Proof_Type)) || '').trim().toUpperCase();
-  var alreadyUpgraded = String((cycle && cycle.Overdue_Evidence_Required) || '').toUpperCase() === 'TRUE';
-  var requireOnOverdue = String(
-    (config && config.REQUIRE_EVIDENCE_ON_OVERDUE !== undefined && config.REQUIRE_EVIDENCE_ON_OVERDUE !== '')
-      ? config.REQUIRE_EVIDENCE_ON_OVERDUE
-      : 'TRUE'
-  ).toUpperCase() === 'TRUE';
+  var alreadyUpgraded = parseBooleanConfig(cycle && cycle.Overdue_Evidence_Required, false);
+  var requireOnOverdue = parseBooleanConfig(config && config.REQUIRE_EVIDENCE_ON_OVERDUE, true);
 
   var status = String((cycle && cycle.Status) || '').trim();
   var isTerminalOrSubmitted = (
@@ -718,9 +914,14 @@ if (typeof module !== 'undefined') {
     getNextWorkingDay: getNextWorkingDay,
     getSameOrNextWorkingDay: getSameOrNextWorkingDay,
     getNow: getNow,
+    getNowForMode: getNowForMode,
     getSpreadsheet: getSpreadsheet,
     loadConfig: loadConfig,
     setConfigValue: setConfigValue,
+    syncTrustedAuthState_: syncTrustedAuthState_,
+    getTrustedAuthConfig_: getTrustedAuthConfig_,
+    normalizeBooleanConfigString: normalizeBooleanConfigString,
+    parseBooleanConfig: parseBooleanConfig,
     generateDeterministicCycleId: generateDeterministicCycleId,
     generateVerificationCode: generateVerificationCode,
     getCurrentActorEmail: getCurrentActorEmail,
@@ -735,6 +936,9 @@ if (typeof module !== 'undefined') {
     appendNotificationLog: appendNotificationLog,
     isValidEmail: isValidEmail,
     parseEmailList: parseEmailList,
+    buildPrevCycleMap: buildPrevCycleMap,
+    getCycleActionWindowStartMs: getCycleActionWindowStartMs,
+    resetDashboardSheetPresentation_: resetDashboardSheetPresentation_,
     classifyCycleForDashboard: classifyCycleForDashboard,
     resolveEffectiveProofRequirement: resolveEffectiveProofRequirement,
     getUserRoleContext: getUserRoleContext

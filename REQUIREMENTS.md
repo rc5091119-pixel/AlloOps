@@ -2,13 +2,12 @@
 
 | Requirement | Implementation | Verification |
 |---|---|---|
-| Google Sheets as primary UI & data store | 7 sheets initialized by `setupSystem()` in `src/02_Setup.js` | `tests/integration.test.js` |
-| Mandatory 4 dummy tasks (Daily, 7d, 15d, 30d) | `DEFAULT_TASKS` in `src/00_Constants.js` (`TASK-001`..`TASK-004`) | `tests/integration.test.js` |
-| Configurable employees/tasks/frequencies | `Task_Master` & `Configuration` sheets (no code changes needed) | `src/03_RecurrenceEngine.js` |
-| Recurrence engine (working days, holidays, IST) | `calculateNextDueDate`, `generateCyclesForAllTasks` in `src/03_RecurrenceEngine.js` | `tests/unit.test.js` |
-| Single-point employee operating view | `Employee_Dashboard` inline edit + `EmployeeSidebar.html` | Test 2 in `tests/integration.test.js` |
-| Daily WhatsApp completion (Self & Evidence) | `SELF_CONFIRMATION` + `EVIDENCE_REQUIRED` (verification code + Drive upload + review) | Test 3 in `tests/integration.test.js` |
-| Centralized Manager Dashboard & Ack | `Manager_Dashboard` + `ManagerSidebar.html` + `acknowledgeOverdueCycle()` | Test 4 & 5 in `tests/integration.test.js` |
-| Same-day alert & Leadership escalation | `runSLAMonitor()` in `src/07_NotificationAndSLA.js` | Test 4, 6, 7 in `tests/integration.test.js` |
-| Duplicate prevention & LockService | Deterministic `Cycle_ID`, `withScriptLock()`, `Notification_Log` dedupe | Test 8 in `tests/integration.test.js` |
-| Demonstration mode & dry-run safety | `DEMO_MODE`, `DRY_RUN_MODE`, `seedDemoScenario()`, `resetDemoData()` | `src/08_TriggersAndDemo.js` |
+| 1. Google Sheets as primary UI & data store | 7 sheets initialized by `setupSystem()` in `src/02_Setup.js` | `tests/integration.test.js` (Setup) |
+| 2. Mandatory 4 dummy tasks (Daily, 7d, 15d, 30d) | `DEFAULT_TASKS` in `src/00_Constants.js` (`TASK-001`..`TASK-004`) | `tests/integration.test.js` (Setup) |
+| 3. Configurable employees/tasks/frequencies/windows | `Task_Master` (`Initial_Due_Date`, `Action_Window_Days`) & `Configuration` | `src/03_RecurrenceEngine.js` |
+| 4. Recurrence engine (IST, working days, holidays, modes) | `FIXED_SCHEDULE` & `COMPLETION_BASED`, `Available_From` non-overlap | `tests/unit.test.js`, `tests/integration.test.js` |
+| 5. Role-based employee & manager operating views | `EmployeeSidebar.html` (per-user email-locked), `Employee_Dashboard` (4 sections, manager-controlled `B2`), `Manager_Dashboard`, `ManagerSidebar.html` | `tests/integration.test.js` (Role & Isolation tests) |
+| 6. Daily WhatsApp & overdue evidence verification | `SELF_CONFIRMATION`, `TICKET_ID`, `EVIDENCE_REQUIRED`, `REQUIRE_EVIDENCE_ON_OVERDUE` (`TRUE`/`FALSE`), Drive upload + approve/reject | `tests/integration.test.js` (Test 3, Overdue Policy tests) |
+| 7. Centralized Manager Dashboard, Ack & SLA Escalation | `Manager_Dashboard`, `acknowledgeOverdueCycle()`, `runSLAMonitor()` (including `EVIDENCE_SUBMITTED` review SLA) | `tests/integration.test.js` (Tests 4–7, P0 SLA tests) |
+| 8. Duplicate prevention, LockService & Auth hardening | Deterministic `Cycle_ID`, `withScriptLock()`, pre-send `ScriptProperties` marker, trusted pre-edit auth state | `tests/integration.test.js` (Test 8, P0 Security & SLA tests) |
+| 9. Demonstration mode & isolated live test runner | `DEMO_MODE`, `DRY_RUN_MODE`, `getNowForMode()`, `09_LiveTestRunner.js` (`BATCH_1`–`BATCH_4`) | `tests/integration.test.js` (P1 Isolation & LiveTestRunner tests) |

@@ -12,8 +12,21 @@ function assertEmployeeAuthorized_(ss, cycle, actorEmail, config) {
   }
 
   var expected = String(cycle.Employee_Email || '').trim().toLowerCase();
+  if (!expected || !isValidEmail(expected)) {
+    appendAuditLog(
+      ss,
+      actorEmail,
+      'INVALID_CYCLE_ASSIGNMENT',
+      'CYCLE',
+      cycle.Cycle_ID,
+      { employeeEmail: cycle.Employee_Email || '', assignedTo: cycle.Assigned_To || '' },
+      String(cycle.Is_Demo).toUpperCase() === 'TRUE',
+      config
+    );
+    throw new Error('Cycle ' + cycle.Cycle_ID + ' has a missing or invalid assigned Employee_Email. Contact Manager to repair assignment.');
+  }
   var actual = String(actorEmail).trim().toLowerCase();
-  if (expected && actual !== expected) {
+  if (actual !== expected) {
     appendAuditLog(
       ss,
       actorEmail,
@@ -80,6 +93,35 @@ function findTaskById_(tmSheet, taskId) {
 }
 
 /**
+ * Enforces backend actionability: rejects completion attempts for UPCOMING cycles
+ * (before Available_From). Preserves early completion within the action window.
+ */
+function assertCycleActionableNow_(ss, cycle, config, actor) {
+  var status = String(cycle.Status || '').trim();
+  if (status !== CYCLE_STATUS.PENDING) return;
+  var now = getNow(config);
+  var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+  var prevCycle = tcSheet ? (buildPrevCycleMap(readSheetObjects(tcSheet))[cycle.Cycle_ID] || null) : null;
+  var cls = classifyCycleForDashboard(cycle, now, prevCycle);
+  if (cls === 'UPCOMING') {
+    var availFrom = normalizeDateString(cycle.Available_From) || normalizeDateString(cycle.Due_Date);
+    var winStartMs = getCycleActionWindowStartMs(cycle, prevCycle);
+    var availFromDisplay = winStartMs ? formatTimestampIST(new Date(winStartMs)) : availFrom;
+    appendAuditLog(
+      ss,
+      actor,
+      'UPCOMING_COMPLETION_BLOCKED',
+      'CYCLE',
+      cycle.Cycle_ID,
+      { availableFrom: availFrom, availableFromTimestamp: availFromDisplay, dueDate: normalizeDateString(cycle.Due_Date) },
+      String(cycle.Is_Demo).toUpperCase() === 'TRUE',
+      config
+    );
+    throw new Error('Cycle ' + cycle.Cycle_ID + ' is UPCOMING and not actionable until ' + availFromDisplay + '.');
+  }
+}
+
+/**
  * Public sidebar/UI entry point: derives identity from Google Session and active spreadsheet.
  */
 function submitTicketCompletion(cycleId, ticketId) {
@@ -99,6 +141,7 @@ function submitTicketCompletionInternal_(cycleId, ticketId, actorOverride, ssOve
   var actor = actorOverride || getCurrentActorEmail();
   var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
   assertEmployeeAuthorized_(ss, cycle, actor, config);
+  assertCycleActionableNow_(ss, cycle, config, actor);
 
   if (!isCycleOpenForEmployee(cycle.Status)) {
     appendAuditLog(ss, actor, 'DUPLICATE_COMPLETION_BLOCKED', 'CYCLE', cycleId, { status: cycle.Status }, isDemo, config);
@@ -188,6 +231,7 @@ function submitDailySelfConfirmationInternal_(cycleId, actorOverride, ssOverride
   var actor = actorOverride || getCurrentActorEmail();
   var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
   assertEmployeeAuthorized_(ss, cycle, actor, config);
+  assertCycleActionableNow_(ss, cycle, config, actor);
 
   if (!isCycleOpenForEmployee(cycle.Status)) {
     appendAuditLog(ss, actor, 'DUPLICATE_COMPLETION_BLOCKED', 'CYCLE', cycleId, { status: cycle.Status }, isDemo, config);
@@ -265,6 +309,7 @@ function submitEvidenceCompletionInternal_(payload, actorOverride, ssOverride) {
   var actor = actorOverride || getCurrentActorEmail();
   var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
   assertEmployeeAuthorized_(ss, cycle, actor, config);
+  assertCycleActionableNow_(ss, cycle, config, actor);
 
   if (!isCycleOpenForEmployee(cycle.Status)) {
     appendAuditLog(ss, actor, 'DUPLICATE_COMPLETION_BLOCKED', 'CYCLE', cycleId, { status: cycle.Status }, isDemo, config);

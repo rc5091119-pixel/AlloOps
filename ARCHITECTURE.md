@@ -5,18 +5,20 @@ AlloOps is a serverless Google Apps Script application bound to a Google Spreads
 
 ## Module Layout (`src/`)
 - `00_Constants.js`: Sheet names, column headers, status enums, colors, default config, and mandatory dummy tasks.
-- `01_Utils.js`: `Asia/Kolkata` (IST) date/time math, working-day/holiday calendar, config loader, deterministic ID/code generators, `LockService` wrapper, and `Audit_Log` / `Notification_Log` writers.
-- `02_Setup.js`: Idempotent `setupSystem()` that creates sheets, headers, validations, conditional formatting, and the Drive evidence folder.
-- `03_RecurrenceEngine.js`: Cycle generation for `WORKING_DAILY` and `INTERVAL_DAYS` (`FIXED_SCHEDULE` and `COMPLETION_BASED`).
-- `04_CompletionService.js`: Role authorization, Ticket ID regex validation, self-confirmation, Drive evidence upload, and manager approve/reject workflow.
-- `05_EmployeeDashboard.js`: Builds `Employee_Dashboard` with employee filter, actionable queue, and read-only history.
-- `06_ManagerDashboard.js`: Builds `Manager_Dashboard` with KPIs, employee-wise summary, overdue/evidence queue, and `acknowledgeOverdueCycle()`.
-- `07_NotificationAndSLA.js`: `runSLAMonitor()` time-driven SLA evaluator, retry-capable `MailApp` sender, and dry-run logger.
-- `08_TriggersAndDemo.js`: `onOpen()` menu, `onEdit()` inline completion handler, trigger installer, demo mode helpers, and `runLiveIntegrationTests()`.
+- `01_Utils.js`: `Asia/Kolkata` (IST) date/time math, `getNowForMode()` (`LIVE` vs `DEMO` clock isolation), working-day/holiday calendar, config & boolean parsers, trusted pre-edit auth state (`ALLOOPS_TRUSTED_AUTH_STATE`), dashboard presentation reset (`resetDashboardSheetPresentation_`), cycle classification (`classifyCycleForDashboard`, `getCycleActionWindowStartMs`), `LockService` wrapper, and `Audit_Log` / `Notification_Log` writers.
+- `02_Setup.js`: Idempotent `setupSystem()` and `migrateMissingConfig()` that create/backfill sheets, headers, validations, conditional formatting, protections, and the Drive evidence folder without overwriting operational data.
+- `03_RecurrenceEngine.js`: Cycle generation for `WORKING_DAILY` and `INTERVAL_DAYS` (`FIXED_SCHEDULE` and `COMPLETION_BASED`), `Initial_Due_Date`, `Action_Window_Days` / `Available_From`, overdue evidence policy upgrades, `diagnoseAssignmentMismatches()`, and `reassignCycleOwnership()`.
+- `04_CompletionService.js`: Role authorization (`assertEmployeeAuthorized_`, `assertManagerAuthorized_`), backend actionability guard (`assertCycleActionableNow_`), Ticket ID regex validation, self-confirmation, Drive v3 evidence upload, and manager approve/reject workflow.
+- `05_EmployeeDashboard.js`: Builds the 4-section `Employee_Dashboard` (manager-controlled `B2` filter) and powers `getEmployeeSidebarData()` (strict email-locked employee view + `UserProperties` per-user manager filter).
+- `06_ManagerDashboard.js`: Builds the 4-section `Manager_Dashboard` with KPIs, employee-wise summary, overdue/evidence queue, active/upcoming/completed sections, and `acknowledgeOverdueCycle()`.
+- `07_NotificationAndSLA.js`: `runSLAMonitor()` time-driven SLA evaluator (including `EVIDENCE_SUBMITTED` review/resolution SLA), separated transmission vs post-send logging (`sendEmailWithRetry_`, `recoverPendingNotificationLogs_`), and dry-run logger.
+- `08_TriggersAndDemo.js`: Role-based `onOpen()` menu, `handleSheetEdit()` (`Configuration`, `Task_Master`, `Employee_Dashboard`), trigger installer/verifier, demo mode helpers, and `runLiveIntegrationTests()`.
+- `09_LiveTestRunner.js`: Isolated 4-batch live integration test runner (`LTEST-<id>`), versioned result storage, and timeout recovery.
 - `EmployeeSidebar.html` / `ManagerSidebar.html`: Interactive Apps Script sidebars.
 
 ## Reliability, Security & Known Limitations
 1. **Concurrency**: All state-mutating entry points execute inside `LockService.getScriptLock()` (`withScriptLock`).
-2. **At-Least-Once Email Semantics**: Sending an email via `MailApp` and recording `Manager_Alert_Sent` / `Notification_Log` are two separate operations. AlloOps checks both `Task_Cycles` flags and `Notification_Log` before sending to minimize duplicates, but cannot mathematically guarantee exactly-once delivery if a script crashes immediately after `MailApp.sendEmail()` returns.
-3. **Google Sheets Access-Control Limitations**: Hidden sheets and protected ranges deter accidental edits, but anyone granted **Editor** access to the spreadsheet can technically inspect all sheets. True row-level privacy requires separate per-employee spreadsheets or a backend database (explicitly out of scope).
-4. **WhatsApp Verification Limitation**: Neither a checkbox, verification code, nor uploaded screenshot independently proves WhatsApp server delivery. `EVIDENCE_REQUIRED` provides an auditable human-reviewable trail; official WhatsApp Business Cloud API webhook verification is documented as a future extension.
+2. **Pre-Edit Authorization Baseline**: `Configuration` edits (single-cell and multi-cell pastes) are validated against `ALLOOPS_TRUSTED_AUTH_STATE` in `ScriptProperties` so unauthorized users cannot self-promote via `MANAGER_EMAIL`, `LEADERSHIP_EMAILS`, or `ALLOW_UNAUTHENTICATED_EDIT_FALLBACK`.
+3. **Mail Delivery & Post-Send Logging**: `MailApp.sendEmail()` is separated from `appendNotificationLog()`. Once `MailApp.sendEmail()` returns, a durable `ScriptProperties` marker prevents resends even if `appendNotificationLog()` fails; pending logs are recovered on the next `runSLAMonitor()` run. External transmission ambiguity (e.g., an unhandled network timeout inside `MailApp.sendEmail()` itself after SMTP handoff) remains an inherent distributed-systems limitation.
+4. **Google Sheets Access-Control Limitations**: Hidden sheets, protected ranges, and `onEdit` reverts deter unauthorized edits, but anyone granted **Editor** access to a shared Google Spreadsheet or bound Apps Script project can technically inspect raw sheets or script code. True row-level confidentiality requires separate per-employee interfaces or a backend database outside a shared spreadsheet.
+5. **WhatsApp Verification Limitation**: Neither a checkbox, verification code, nor uploaded screenshot independently proves WhatsApp server delivery; `EVIDENCE_REQUIRED` provides an auditable human-reviewable trail.

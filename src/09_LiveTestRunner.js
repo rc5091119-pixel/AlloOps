@@ -33,26 +33,36 @@ var LIVE_TEST_PROPS = {
   SNAPSHOT: 'ALLOOPS_LIVE_TEST_SNAPSHOT',
   RESULTS: 'ALLOOPS_LIVE_TEST_RESULTS'
 };
+var LIVE_TEST_VERSION = '2.0.0';
 
 function generateLiveTestRunId_() {
-  return 'LTEST-' + new Date().getTime().toString(36).toUpperCase();
+  return 'LTEST-' + new Date().getTime().toString(36).toUpperCase() + '-' + Math.floor(Math.random() * 1000).toString(36).toUpperCase();
 }
 
 function loadLiveTestResults_() {
   var raw = getScriptProp_(LIVE_TEST_PROPS.RESULTS);
   if (!raw) return {};
   try {
-    return JSON.parse(raw) || {};
+    var parsed = JSON.parse(raw) || {};
+    if (parsed.__version !== LIVE_TEST_VERSION) {
+      return {};
+    }
+    return parsed;
   } catch (e) {
     return {};
   }
 }
 
 function saveLiveTestResults_(resultsObj) {
-  setScriptProp_(LIVE_TEST_PROPS.RESULTS, JSON.stringify(resultsObj || {}));
+  var out = {};
+  Object.keys(resultsObj || {}).forEach(function (k) { out[k] = resultsObj[k]; });
+  out.__version = LIVE_TEST_VERSION;
+  setScriptProp_(LIVE_TEST_PROPS.RESULTS, JSON.stringify(out));
 }
 
-function clearLiveTestResults() {
+function clearLiveTestResults(ssOverride) {
+  var ss = getSpreadsheet(ssOverride);
+  assertManagerAuthorized_(ss, 'CLEAR_LIVE_TEST_RESULTS', getCurrentActorEmail(), getTrustedAuthConfig_(ss));
   setScriptProp_(LIVE_TEST_PROPS.RESULTS, '{}');
   return { ok: true, message: 'Cleared saved live integration test batch results.' };
 }
@@ -65,6 +75,7 @@ function cleanupLiveTestRun_(ss, runId) {
   if (!runId) return 0;
   var deleted = 0;
   var targets = [
+    { sheetName: SHEETS.TASK_MASTER, colName: 'Task_ID' },
     { sheetName: SHEETS.TASK_CYCLES, colName: 'Cycle_ID' },
     { sheetName: SHEETS.NOTIFICATION_LOG, colName: 'Cycle_ID' },
     { sheetName: SHEETS.AUDIT_LOG, colName: 'Target_ID' }
@@ -82,7 +93,7 @@ function cleanupLiveTestRun_(ss, runId) {
     for (var r = values.length - 1; r >= 1; r--) {
       var cellVal = String(values[r][colIdx] || '');
       var detailsVal = detailsIdx !== -1 ? String(values[r][detailsIdx] || '') : '';
-      if (cellVal.indexOf(runId) === 0 || detailsVal.indexOf(runId) !== -1) {
+      if (cellVal.indexOf(runId) !== -1 || detailsVal.indexOf(runId) !== -1) {
         sheet.deleteRow(r + 1);
         deleted++;
       }
@@ -90,6 +101,31 @@ function cleanupLiveTestRun_(ss, runId) {
   });
 
   return deleted;
+}
+
+function createIsolatedLiveTestTask_(ss, taskId, opts) {
+  var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
+  var nowStr = formatTimestampIST(new Date());
+  var rowObj = {
+    Task_ID: taskId,
+    Task_Name: opts.Task_Name || ('Isolated Live Test ' + taskId),
+    Assigned_To: opts.Assigned_To || 'Employee B',
+    Employee_Email: opts.Employee_Email || 'employee.b@example.com',
+    Recurrence_Type: opts.Recurrence_Type || RECURRENCE_TYPE.INTERVAL_DAYS,
+    Recurrence_Days: opts.Recurrence_Days !== undefined ? String(opts.Recurrence_Days) : '7',
+    Recurrence_Mode: opts.Recurrence_Mode || RECURRENCE_MODE.FIXED_SCHEDULE,
+    Proof_Type: opts.Proof_Type || PROOF_TYPE.TICKET_ID,
+    Ticket_Regex: opts.Ticket_Regex || '^TKT-[0-9]+$|^LTEST-[A-Z0-9-]+$',
+    Deadline_Time: opts.Deadline_Time || '17:00',
+    Active: opts.Active !== undefined ? opts.Active : 'FALSE',
+    Notes: 'Temporary isolated live test task (' + taskId + ')',
+    Created_At: nowStr,
+    Updated_At: nowStr,
+    Initial_Due_Date: opts.Initial_Due_Date || '2026-12-01',
+    Action_Window_Days: opts.Action_Window_Days !== undefined ? String(opts.Action_Window_Days) : '7'
+  };
+  appendSheetObject(tmSheet, HEADERS.TASK_MASTER, rowObj);
+  return rowObj;
 }
 
 /**
@@ -172,6 +208,7 @@ function runLiveTestBatch(batchKey, ssOverride) {
     }
 
     var ss = getSpreadsheet(ssOverride);
+    assertManagerAuthorized_(ss, 'LIVE_TEST_BATCH:' + batchKey, getCurrentActorEmail(), getTrustedAuthConfig_(ss));
     var startMs = new Date().getTime();
     var simDate = '2026-12-01';
     var simIso = simDate + 'T10:00:00+05:30';
@@ -181,7 +218,6 @@ function runLiveTestBatch(batchKey, ssOverride) {
 
     var ctxInfo = beginIsolatedLiveTest_(ss, simIso);
     var runId = ctxInfo.runId;
-    var extraCreatedCycleIds = [];
     var passed = false;
     var detail = '';
     var errorMsg = '';
@@ -189,45 +225,59 @@ function runLiveTestBatch(batchKey, ssOverride) {
     try {
       var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
       var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
-      if (!tmSheet || !tcSheet) {
+      var nlSheet = ss.getSheetByName(SHEETS.NOTIFICATION_LOG);
+      if (!tmSheet || !tcSheet || !nlSheet) {
         throw new Error('Required sheets missing. Run setupSystem() first.');
       }
-      var tasks = readSheetObjects(tmSheet);
       var cfg = loadConfig(ss);
 
       if (batchKey === 'BATCH_1') {
-        var taskB = tasks.filter(function (t) { return t.Task_ID === 'TASK-002'; })[0];
-        if (!taskB) throw new Error('TASK-002 not found in Task_Master.');
+        var isoTaskId1 = runId + '-T7';
+        var taskB = createIsolatedLiveTestTask_(ss, isoTaskId1, {
+          Assigned_To: 'Employee B',
+          Employee_Email: 'employee.b@example.com',
+          Recurrence_Type: RECURRENCE_TYPE.INTERVAL_DAYS,
+          Recurrence_Days: '7',
+          Recurrence_Mode: RECURRENCE_MODE.FIXED_SCHEDULE,
+          Proof_Type: PROOF_TYPE.TICKET_ID,
+          Active: 'TRUE',
+          Initial_Due_Date: simDate,
+          Action_Window_Days: '7'
+        });
 
+        generateCyclesForAllTasksInternal_(ss, { isDemo: true, taskIdFilter: isoTaskId1 });
+        var c1Id = generateDeterministicCycleId(isoTaskId1, simDate, true);
         var nextDue = calculateNextDueDate(taskB, simDate, cfg);
-        var expectedNextId = generateDeterministicCycleId(taskB.Task_ID, nextDue, true);
-        var nextExistedBefore = !!findCycleById_(tcSheet, expectedNextId);
+        var expectedNextId = generateDeterministicCycleId(isoTaskId1, nextDue, true);
 
-        var c1 = buildCycleObject(taskB, simDate, cfg, true);
-        c1.Cycle_ID = runId + '-TASK-002-' + simDate;
-        appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, c1);
-
-        var comp = submitTicketCompletionInternal_(c1.Cycle_ID, 'LTEST-101', taskB.Employee_Email, ss);
+        var comp = submitTicketCompletionInternal_(c1Id, 'LTEST-101', taskB.Employee_Email, ss);
         var nextCycle = findCycleById_(tcSheet, expectedNextId);
-        if (!nextExistedBefore && nextCycle) {
-          extraCreatedCycleIds.push(expectedNextId);
-        }
-        passed = (comp.status === CYCLE_STATUS.COMPLETED) && !!nextCycle;
-        detail = 'Completed ' + c1.Cycle_ID + '; next cycle ' + (nextCycle ? nextCycle.Cycle_ID : 'none') + ' prepared.';
+        passed = (comp.status === CYCLE_STATUS.COMPLETED) && !!nextCycle && (nextCycle.Status === CYCLE_STATUS.PENDING);
+        detail = 'Completed ' + c1Id + '; isolated next cycle ' + (nextCycle ? nextCycle.Cycle_ID : 'none') + ' verified.';
       } else if (batchKey === 'BATCH_2') {
-        var taskA = tasks.filter(function (t) { return t.Task_ID === 'TASK-001'; })[0];
-        if (!taskA) throw new Error('TASK-001 not found in Task_Master.');
+        var isoTaskId2 = runId + '-T1';
+        var taskA = createIsolatedLiveTestTask_(ss, isoTaskId2, {
+          Assigned_To: 'Employee A',
+          Employee_Email: 'employee.a@example.com',
+          Recurrence_Type: RECURRENCE_TYPE.WORKING_DAILY,
+          Recurrence_Days: '1',
+          Recurrence_Mode: RECURRENCE_MODE.FIXED_SCHEDULE,
+          Proof_Type: PROOF_TYPE.SELF_CONFIRMATION,
+          Active: 'FALSE',
+          Initial_Due_Date: simDate,
+          Action_Window_Days: '1'
+        });
 
         // 3A: Self-confirmation cycle
         var cSelf = buildCycleObject(taskA, simDate, cfg, true);
-        cSelf.Cycle_ID = runId + '-TASK-001-SELF';
+        cSelf.Cycle_ID = runId + '-T1-SELF';
         cSelf.Proof_Type = PROOF_TYPE.SELF_CONFIRMATION;
         appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, cSelf);
         var selfRes = submitDailySelfConfirmationInternal_(cSelf.Cycle_ID, taskA.Employee_Email, ss);
 
         // 3B: Evidence-required cycle & deterministic verification code check
         var cEv = buildCycleObject(taskA, simDate, cfg, true);
-        cEv.Cycle_ID = runId + '-TASK-001-EV';
+        cEv.Cycle_ID = runId + '-T1-EV';
         cEv.Proof_Type = PROOF_TYPE.EVIDENCE_REQUIRED;
         cEv.Verification_Code = generateVerificationCode(cEv.Cycle_ID);
         appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, cEv);
@@ -235,53 +285,93 @@ function runLiveTestBatch(batchKey, ssOverride) {
         passed = (selfRes.status === CYCLE_STATUS.COMPLETED) && /^AO-[A-Z0-9]{6}$/.test(cEv.Verification_Code);
         detail = 'Self-confirm=' + selfRes.status + '; Evidence code=' + cEv.Verification_Code;
       } else if (batchKey === 'BATCH_3') {
-        var taskB3 = tasks.filter(function (t) { return t.Task_ID === 'TASK-002'; })[0];
-        if (!taskB3) throw new Error('TASK-002 not found in Task_Master.');
+        var isoTaskId3 = runId + '-T7-SLA';
+        var taskB3 = createIsolatedLiveTestTask_(ss, isoTaskId3, {
+          Assigned_To: 'Employee B',
+          Employee_Email: 'employee.b@example.com',
+          Recurrence_Type: RECURRENCE_TYPE.INTERVAL_DAYS,
+          Recurrence_Days: '7',
+          Recurrence_Mode: RECURRENCE_MODE.FIXED_SCHEDULE,
+          Proof_Type: PROOF_TYPE.TICKET_ID,
+          Active: 'FALSE',
+          Initial_Due_Date: simDate,
+          Action_Window_Days: '7'
+        });
 
         setConfigValue(ss, 'REQUIRE_EVIDENCE_ON_OVERDUE', 'FALSE');
         var c3 = buildCycleObject(taskB3, simDate, cfg, true);
-        c3.Cycle_ID = runId + '-TASK-002-SLA';
+        c3.Cycle_ID = runId + '-T7-SLA-CYC';
         appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, c3);
 
-        var sla1 = runSLAMonitorInternal_(ss);
+        var sla1 = runSLAMonitorInternal_(ss, { taskIdFilter: isoTaskId3 });
         var afterOverdue = findCycleById_(tcSheet, c3.Cycle_ID);
         var ack = acknowledgeOverdueCycleInternal_(c3.Cycle_ID, runId + ' ack', 'Follow up', cfg.MANAGER_EMAIL, ss);
         var compAfterAck = submitTicketCompletionInternal_(c3.Cycle_ID, 'LTEST-ACK-1', taskB3.Employee_Email, ss);
+        var c3Alerts = readSheetObjects(nlSheet).filter(function (l) {
+          return String(l.Cycle_ID) === c3.Cycle_ID && String(l.Event_Type) === NOTIFICATION_EVENT.MANAGER_ALERT;
+        });
 
         passed = (afterOverdue && afterOverdue.Status === CYCLE_STATUS.OVERDUE) &&
           (sla1.dryRun === true) &&
+          (c3Alerts.length === 1) &&
           (ack.underlyingStatus === CYCLE_STATUS.OVERDUE) &&
           (compAfterAck.status === CYCLE_STATUS.COMPLETED);
-        detail = 'Overdue detected, DRY_RUN alert logged, Ack preserved OVERDUE, then completed.';
+        detail = 'Overdue detected, exact DRY_RUN alert logged, Ack preserved OVERDUE, then completed.';
       } else if (batchKey === 'BATCH_4') {
-        var taskC = tasks.filter(function (t) { return t.Task_ID === 'TASK-003'; })[0];
-        if (!taskC) throw new Error('TASK-003 not found in Task_Master.');
+        var isoTaskId4 = runId + '-T15-ESC';
+        var taskC = createIsolatedLiveTestTask_(ss, isoTaskId4, {
+          Assigned_To: 'Employee C',
+          Employee_Email: 'employee.c@example.com',
+          Recurrence_Type: RECURRENCE_TYPE.INTERVAL_DAYS,
+          Recurrence_Days: '15',
+          Recurrence_Mode: RECURRENCE_MODE.FIXED_SCHEDULE,
+          Proof_Type: PROOF_TYPE.TICKET_ID,
+          Active: 'FALSE',
+          Initial_Due_Date: simDate,
+          Action_Window_Days: '15'
+        });
 
-        var c4 = buildCycleObject(taskC, simDate, cfg, true);
-        c4.Cycle_ID = runId + '-TASK-003-ESC';
-        appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, c4);
+        // Branch 1: Missing Manager Ack -> Leadership Escalation
+        var cAckEsc = buildCycleObject(taskC, simDate, cfg, true);
+        cAckEsc.Cycle_ID = runId + '-ESC-ACK';
+        appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, cAckEsc);
 
-        // 17:15 -> OVERDUE + DRY_RUN Manager Alert
-        var rAlert = runSLAMonitorInternal_(ss);
-        // Advance +65 min -> 18:20 -> Leadership Escalation (DRY_RUN)
+        // Branch 2: Manager Acknowledged, but Resolution SLA (11:00 AM next working day) exceeded -> Leadership Escalation
+        var cResEsc = buildCycleObject(taskC, simDate, cfg, true);
+        cResEsc.Cycle_ID = runId + '-ESC-RES';
+        appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, cResEsc);
+
+        // 17:15 -> OVERDUE + DRY_RUN Manager Alerts for both
+        var rAlert = runSLAMonitorInternal_(ss, { taskIdFilter: isoTaskId4 });
+        acknowledgeOverdueCycleInternal_(cResEsc.Cycle_ID, runId + ' acked', 'Monitoring', cfg.MANAGER_EMAIL, ss);
+
+        // Advance +65 min -> 18:20 -> Ack SLA Escalation for cAckEsc only
         setConfigValue(ss, 'DEMO_SIMULATED_NOW', simDate + 'T18:20:00+05:30');
-        var rEsc = runSLAMonitorInternal_(ss);
-        // Repeat run -> 0 duplicate alerts/escalations
-        var rDup = runSLAMonitorInternal_(ss);
+        runSLAMonitorInternal_(ss, { taskIdFilter: isoTaskId4 });
 
-        passed = (rAlert.dryRun === true) &&
-          (rEsc.escalationsSent >= 1) &&
-          (rDup.managerAlertsSent === 0 && rDup.escalationsSent === 0);
-        detail = 'Escalations=' + rEsc.escalationsSent + '; Repeat run duplicates=' + (rDup.managerAlertsSent + rDup.escalationsSent);
+        // Advance past 11:00 AM next working day (2026-12-02T11:05:00+05:30) -> Resolution SLA Escalation for cResEsc
+        setConfigValue(ss, 'DEMO_SIMULATED_NOW', '2026-12-02T11:05:00+05:30');
+        runSLAMonitorInternal_(ss, { taskIdFilter: isoTaskId4 });
+
+        // Repeat run -> 0 duplicate notification rows for either test cycle
+        runSLAMonitorInternal_(ss, { taskIdFilter: isoTaskId4 });
+
+        var logs = readSheetObjects(nlSheet);
+        var ackEscLogs = logs.filter(function (l) {
+          return String(l.Cycle_ID) === cAckEsc.Cycle_ID && String(l.Event_Type) === NOTIFICATION_EVENT.LEADERSHIP_ESCALATION;
+        });
+        var resEscLogs = logs.filter(function (l) {
+          return String(l.Cycle_ID) === cResEsc.Cycle_ID && String(l.Event_Type) === NOTIFICATION_EVENT.LEADERSHIP_ESCALATION;
+        });
+
+        passed = (rAlert.dryRun === true) && (ackEscLogs.length === 1) && (resEscLogs.length === 1);
+        detail = 'Both escalation branches verified (AckSLA=' + ackEscLogs.length + ', ResSLA=' + resEscLogs.length + ') with 0 duplicates.';
       }
     } catch (err) {
       passed = false;
       errorMsg = err && err.message ? err.message : String(err);
     } finally {
       finishIsolatedLiveTest_(ss, runId);
-      if (extraCreatedCycleIds.length > 0) {
-        extraCreatedCycleIds.forEach(function (cid) { cleanupLiveTestRun_(ss, cid); });
-      }
     }
 
     var durationMs = new Date().getTime() - startMs;
@@ -310,6 +400,7 @@ function runLiveTestBatch(batchKey, ssOverride) {
  */
 function runRemainingLiveTestBatches(ssOverride) {
   var ss = getSpreadsheet(ssOverride);
+  assertManagerAuthorized_(ss, 'RUN_REMAINING_LIVE_TESTS', getCurrentActorEmail(), getTrustedAuthConfig_(ss));
   var keys = ['BATCH_1', 'BATCH_2', 'BATCH_3', 'BATCH_4'];
   var results = loadLiveTestResults_();
   var executed = [];
