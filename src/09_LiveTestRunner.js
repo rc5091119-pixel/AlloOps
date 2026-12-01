@@ -118,6 +118,7 @@ function recoverInterruptedLiveTest_(ssOverride) {
     if (snap.prevDemoMode !== undefined) setConfigValue(ss, 'DEMO_MODE', snap.prevDemoMode);
     if (snap.prevSimNow !== undefined) setConfigValue(ss, 'DEMO_SIMULATED_NOW', snap.prevSimNow);
     if (snap.prevDryRun !== undefined) setConfigValue(ss, 'DRY_RUN_MODE', snap.prevDryRun);
+    if (snap.prevRequireEv !== undefined) setConfigValue(ss, 'REQUIRE_EVIDENCE_ON_OVERDUE', snap.prevRequireEv);
   }
 
   setScriptProp_(LIVE_TEST_PROPS.SNAPSHOT, '');
@@ -140,6 +141,7 @@ function beginIsolatedLiveTest_(ss, simulatedNowIso) {
     prevDemoMode: String(config.DEMO_MODE || 'FALSE'),
     prevSimNow: String(config.DEMO_SIMULATED_NOW || ''),
     prevDryRun: String(config.DRY_RUN_MODE || 'TRUE'),
+    prevRequireEv: String(config.REQUIRE_EVIDENCE_ON_OVERDUE || 'TRUE'),
     startedAt: formatTimestampIST(new Date())
   };
   setScriptProp_(LIVE_TEST_PROPS.SNAPSHOT, JSON.stringify(snapshot));
@@ -236,6 +238,7 @@ function runLiveTestBatch(batchKey, ssOverride) {
         var taskB3 = tasks.filter(function (t) { return t.Task_ID === 'TASK-002'; })[0];
         if (!taskB3) throw new Error('TASK-002 not found in Task_Master.');
 
+        setConfigValue(ss, 'REQUIRE_EVIDENCE_ON_OVERDUE', 'FALSE');
         var c3 = buildCycleObject(taskB3, simDate, cfg, true);
         c3.Cycle_ID = runId + '-TASK-002-SLA';
         appendSheetObject(tcSheet, HEADERS.TASK_CYCLES, c3);

@@ -120,9 +120,11 @@ function refreshEmployeeDashboard(ssOverride) {
         : ('Every ' + (task.Recurrence_Days || '?') + ' days');
       var policy = resolveEffectiveProofRequirement(c, config, now);
       var effProof = policy.effectiveProofType;
-      var effCode = c.Verification_Code || (effProof === PROOF_TYPE.EVIDENCE_REQUIRED ? generateVerificationCode(c.Cycle_ID) : '');
+      var effCode = c.Verification_Code || (policy.requiresEvidence ? generateVerificationCode(c.Cycle_ID) : '');
       var proofInfo = effProof;
-      if (effProof === PROOF_TYPE.EVIDENCE_REQUIRED && effCode) {
+      if (effProof === PROOF_TYPE.TICKET_ID_AND_EVIDENCE) {
+        proofInfo = 'TICKET_ID + EVIDENCE (Code: ' + effCode + ' — use Employee Sidebar)';
+      } else if (effProof === PROOF_TYPE.EVIDENCE_REQUIRED && effCode) {
         proofInfo = 'EVIDENCE_REQUIRED (Code: ' + effCode + ')';
       } else if (effProof === PROOF_TYPE.TICKET_ID) {
         proofInfo = 'TICKET_ID (enter in Col H)';
@@ -273,24 +275,46 @@ function formatEmployeeDashboard_(sheet, employeeNames, actionableCount, upcomin
 }
 
 /**
- * Returns data payload for the Employee Action Sidebar.
+ * Public sidebar entry point: enforces role-based personal view for employees.
+ * Derives identity strictly from Google Session.
  */
 function getEmployeeSidebarData(employeeFilter) {
-  var ss = getSpreadsheet();
+  return getEmployeeSidebarDataInternal_(employeeFilter, getCurrentActorEmail(), getSpreadsheet());
+}
+
+function getEmployeeSidebarDataInternal_(employeeFilter, actorOverride, ssOverride) {
+  var ss = getSpreadsheet(ssOverride);
   var config = loadConfig(ss);
   var isDemo = String(config.DEMO_MODE).toUpperCase() === 'TRUE';
+  var actor = actorOverride || getCurrentActorEmail();
+  var roleCtx = getUserRoleContext(actor, ss);
+
+  if (!roleCtx.isAuthenticated) {
+    if (String(config.ALLOW_UNAUTHENTICATED_EDIT_FALLBACK).toUpperCase() !== 'TRUE') {
+      appendAuditLog(ss, 'unknown', 'UNAUTHORIZED_SIDEBAR_ACCESS', 'SIDEBAR', 'EmployeeSidebar', { reason: 'Session identity unavailable' }, isDemo, config);
+      throw new Error('User identity unavailable from Google Session. Please sign in with your authorized Google account.');
+    }
+  } else if (roleCtx.role === 'UNAUTHORIZED') {
+    appendAuditLog(ss, actor, 'UNAUTHORIZED_SIDEBAR_ACCESS', 'SIDEBAR', 'EmployeeSidebar', { reason: 'Unrecognized email' }, isDemo, config);
+    throw new Error('Access denied for ' + actor + '. Your account is not assigned to any task or configured as Manager.');
+  }
+
   var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
   var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
 
-  var tasks = readSheetObjects(tmSheet);
   var employees = [];
-  var seen = {};
-  tasks.forEach(function (t) {
-    if (t.Assigned_To && !seen[t.Assigned_To]) {
-      seen[t.Assigned_To] = true;
-      employees.push(t.Assigned_To);
-    }
-  });
+  if (roleCtx.isAuthenticated && !roleCtx.isManager) {
+    employees = roleCtx.assignedEmployeeNames.slice();
+  } else {
+    var tasks = readSheetObjects(tmSheet);
+    var seen = {};
+    tasks.forEach(function (t) {
+      if (t.Assigned_To && !seen[t.Assigned_To]) {
+        seen[t.Assigned_To] = true;
+        employees.push(t.Assigned_To);
+      }
+    });
+  }
 
   var todayStr = formatDateIST(getNow(config));
   var cycles = readSheetObjects(tcSheet).filter(function (c) {
@@ -298,6 +322,11 @@ function getEmployeeSidebarData(employeeFilter) {
     if (!demoMatch) return false;
     var cls = classifyCycleForDashboard(c, todayStr);
     if (cls !== 'OVERDUE' && cls !== 'DUE_TODAY') return false;
+
+    if (roleCtx.isAuthenticated && !roleCtx.isManager) {
+      // Strict personal view: ignore client-supplied employeeFilter for other employees
+      return String(c.Employee_Email || '').trim().toLowerCase() === roleCtx.email;
+    }
     if (employeeFilter && employeeFilter !== 'ALL') {
       return String(c.Assigned_To).trim() === String(employeeFilter).trim();
     }
@@ -307,11 +336,13 @@ function getEmployeeSidebarData(employeeFilter) {
   var nowSide = getNow(config);
   return {
     isDemo: !!isDemo,
+    role: roleCtx.role,
+    actorEmail: roleCtx.email || '',
     employees: employees.map(function (e) { return String(e || ''); }),
     cycles: cycles.map(function (c) {
       var policy = resolveEffectiveProofRequirement(c, config, nowSide);
       var effProof = policy.effectiveProofType;
-      var effCode = c.Verification_Code || (effProof === PROOF_TYPE.EVIDENCE_REQUIRED ? generateVerificationCode(c.Cycle_ID) : '');
+      var effCode = c.Verification_Code || (policy.requiresEvidence ? generateVerificationCode(c.Cycle_ID) : '');
       return {
         cycleId: String(c.Cycle_ID || ''),
         taskName: String(c.Task_Name || ''),
@@ -319,6 +350,7 @@ function getEmployeeSidebarData(employeeFilter) {
         dueDate: normalizeDateString(c.Due_Date),
         status: String(c.Status || ''),
         proofType: String(effProof || ''),
+        ticketId: String(c.Ticket_ID || ''),
         verificationCode: String(effCode || ''),
         reviewNotes: String(c.Evidence_Review_Notes || '')
       };
@@ -331,6 +363,7 @@ if (typeof module !== 'undefined') {
     EMP_DASH: EMP_DASH,
     EMP_DASH_HEADERS: EMP_DASH_HEADERS,
     refreshEmployeeDashboard: refreshEmployeeDashboard,
-    getEmployeeSidebarData: getEmployeeSidebarData
+    getEmployeeSidebarData: getEmployeeSidebarData,
+    getEmployeeSidebarDataInternal_: getEmployeeSidebarDataInternal_
   };
 }

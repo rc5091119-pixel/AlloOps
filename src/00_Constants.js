@@ -27,7 +27,8 @@ var HEADERS = {
     'Active',
     'Notes',
     'Created_At',
-    'Updated_At'
+    'Updated_At',
+    'Initial_Due_Date'
   ],
   TASK_CYCLES: [
     'Cycle_ID',
@@ -64,7 +65,8 @@ var HEADERS = {
     'Is_Demo',
     'Created_At',
     'Updated_At',
-    'Original_Proof_Type'
+    'Original_Proof_Type',
+    'Overdue_Evidence_Required'
   ],
   NOTIFICATION_LOG: [
     'Log_ID',
@@ -107,7 +109,8 @@ var CYCLE_STATUS = {
 var PROOF_TYPE = {
   TICKET_ID: 'TICKET_ID',
   SELF_CONFIRMATION: 'SELF_CONFIRMATION',
-  EVIDENCE_REQUIRED: 'EVIDENCE_REQUIRED'
+  EVIDENCE_REQUIRED: 'EVIDENCE_REQUIRED',
+  TICKET_ID_AND_EVIDENCE: 'TICKET_ID_AND_EVIDENCE'
 };
 
 var RECURRENCE_TYPE = {
@@ -177,7 +180,7 @@ var DEFAULT_CONFIG = [
   ['MANAGER_EMAIL', 'manager@example.com', 'Manager email address for overdue task alerts'],
   ['LEADERSHIP_EMAILS', 'leadership@example.com', 'Comma-separated leadership emails for escalations'],
   ['DAILY_COMPLETION_METHOD', 'SELF_CONFIRMATION', 'Default daily task proof mode: SELF_CONFIRMATION or EVIDENCE_REQUIRED'],
-  ['REQUIRE_EVIDENCE_ON_OVERDUE', 'TRUE', 'If TRUE, overdue SELF_CONFIRMATION tasks automatically require screenshot evidence + verification code'],
+  ['REQUIRE_EVIDENCE_ON_OVERDUE', 'TRUE', 'If TRUE, overdue SELF_CONFIRMATION and TICKET_ID tasks require screenshot evidence + verification code'],
   ['EVIDENCE_FOLDER_ID', '', 'Google Drive folder ID for uploaded screenshot evidence (auto-created if blank)'],
   ['DRY_RUN_MODE', 'TRUE', 'TRUE logs emails without sending via MailApp; set FALSE after configuring real test emails'],
   ['DEMO_MODE', 'FALSE', 'TRUE enables simulated dates and accelerated SLA windows for demonstration'],
@@ -204,6 +207,7 @@ var DEFAULT_TASKS = [
     true,
     'Share daily operations update in WhatsApp group',
     '',
+    '',
     ''
   ],
   [
@@ -219,6 +223,7 @@ var DEFAULT_TASKS = [
     '17:00',
     true,
     'Complete weekly portal task and enter Ticket ID',
+    '',
     '',
     ''
   ],
@@ -236,6 +241,7 @@ var DEFAULT_TASKS = [
     true,
     'Complete bi-monthly portal task and enter Ticket ID',
     '',
+    '',
     ''
   ],
   [
@@ -251,6 +257,7 @@ var DEFAULT_TASKS = [
     '17:00',
     true,
     'Complete monthly portal task and enter Ticket ID',
+    '',
     '',
     ''
   ]

@@ -38,19 +38,9 @@ function setupSystem(ssOverride) {
     initDataSheetHeaders_(ss.getSheetByName(SHEETS.AUDIT_LOG), HEADERS.AUDIT_LOG);
     initDataSheetHeaders_(ss.getSheetByName(SHEETS.CONFIGURATION), HEADERS.CONFIGURATION);
 
-    // 3. Seed Configuration (idempotent: only add missing keys)
+    // 3. Seed & migrate Configuration (idempotent: only add missing keys, apply boolean dropdowns)
     var configSheet = ss.getSheetByName(SHEETS.CONFIGURATION);
-    var existingConfig = {};
-    var cfgValues = configSheet.getDataRange().getValues();
-    for (var i = 1; i < cfgValues.length; i++) {
-      var key = String(cfgValues[i][0] || '').trim();
-      if (key) existingConfig[key] = true;
-    }
-    DEFAULT_CONFIG.forEach(function (row) {
-      if (!existingConfig[row[0]]) {
-        configSheet.appendRow(row);
-      }
-    });
+    migrateMissingConfigInternal_(ss, getCurrentActorEmail());
     formatHeaderRow_(configSheet, HEADERS.CONFIGURATION.length);
 
     // 4. Seed Task_Master (only if no task rows exist yet)
@@ -181,6 +171,13 @@ function applyTaskMasterValidationAndFormat_(sheet) {
 
     sheet.getRange(2, 10, maxRows - 1, 1).setNumberFormat('@');
     sheet.getRange(2, 11, maxRows - 1, 1).insertCheckboxes();
+
+    var initDateRule = SpreadsheetApp.newDataValidation()
+      .requireDate()
+      .setAllowInvalid(false)
+      .build();
+    sheet.getRange(2, 15, maxRows - 1, 1).setDataValidation(initDateRule);
+    sheet.getRange(2, 15, maxRows - 1, 1).setNumberFormat('yyyy-mm-dd');
   } catch (e) {
     // Ignore in mock environment
   }
@@ -299,9 +296,99 @@ function applySystemProtections_(ss) {
   });
 }
 
+/**
+ * Authorized, non-destructive action to append missing DEFAULT_CONFIG keys
+ * and apply TRUE/FALSE dropdown validation without overwriting existing data.
+ */
+function migrateMissingConfig() {
+  return withScriptLock(function () {
+    var ss = getSpreadsheet();
+    var config = loadConfig(ss);
+    var actor = getCurrentActorEmail();
+    if (typeof assertManagerAuthorized_ === 'function') {
+      assertManagerAuthorized_(ss, 'CONFIG_MIGRATION', actor, config);
+    }
+    var res = migrateMissingConfigInternal_(ss, actor);
+    if (typeof refreshEmployeeDashboard === 'function') refreshEmployeeDashboard(ss);
+    if (typeof refreshManagerDashboard === 'function') refreshManagerDashboard(ss);
+    return res;
+  });
+}
+
+function migrateMissingConfigInternal_(ss, actor) {
+  var configSheet = ss.getSheetByName(SHEETS.CONFIGURATION);
+  if (!configSheet) {
+    throw new Error('Configuration sheet not found. Run setupSystem() first.');
+  }
+
+  var existingConfig = {};
+  var cfgValues = configSheet.getDataRange().getValues();
+  for (var i = 1; i < cfgValues.length; i++) {
+    var key = String(cfgValues[i][0] || '').trim();
+    if (key) existingConfig[key] = true;
+  }
+
+  var addedKeys = [];
+  DEFAULT_CONFIG.forEach(function (row) {
+    if (!existingConfig[row[0]]) {
+      configSheet.appendRow(row);
+      addedKeys.push(row[0]);
+    }
+  });
+
+  applyConfigurationValidation_(configSheet);
+
+  if (addedKeys.length > 0) {
+    appendAuditLog(
+      ss,
+      actor || getCurrentActorEmail(),
+      'CONFIG_MIGRATED',
+      'CONFIGURATION',
+      'DEFAULT_CONFIG',
+      { addedKeys: addedKeys },
+      false
+    );
+  }
+
+  return {
+    ok: true,
+    addedKeys: addedKeys,
+    message: addedKeys.length > 0
+      ? ('Added missing configuration key(s): ' + addedKeys.join(', '))
+      : 'All configuration keys are already present.'
+  };
+}
+
+function applyConfigurationValidation_(configSheet) {
+  if (typeof SpreadsheetApp === 'undefined' || !SpreadsheetApp.newDataValidation) return;
+  try {
+    var boolKeys = {
+      REQUIRE_EVIDENCE_ON_OVERDUE: true,
+      DRY_RUN_MODE: true,
+      DEMO_MODE: true,
+      ALLOW_UNAUTHENTICATED_EDIT_FALLBACK: true
+    };
+    var boolRule = SpreadsheetApp.newDataValidation()
+      .requireValueInList(['TRUE', 'FALSE'], true)
+      .setAllowInvalid(false)
+      .build();
+    var values = configSheet.getDataRange().getValues();
+    for (var i = 1; i < values.length; i++) {
+      var k = String(values[i][0] || '').trim();
+      if (boolKeys[k]) {
+        configSheet.getRange(i + 1, 2).setDataValidation(boolRule);
+      }
+    }
+  } catch (e) {
+    // Ignore in minimal mock environments
+  }
+}
+
 if (typeof module !== 'undefined') {
   module.exports = {
     setupSystem: setupSystem,
+    migrateMissingConfig: migrateMissingConfig,
+    migrateMissingConfigInternal_: migrateMissingConfigInternal_,
     ensureEvidenceFolder_: ensureEvidenceFolder_
   };
 }

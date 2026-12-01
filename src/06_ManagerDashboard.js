@@ -256,11 +256,18 @@ function formatManagerDashboard_(sheet, queueTitleRow, queueHeaderRow, todayTitl
 }
 
 /**
- * Returns data payload for the Manager Review Sidebar.
+ * Public sidebar entry point: strictly restricted to authorized Manager / Leadership.
  */
 function getManagerSidebarData() {
-  var ss = getSpreadsheet();
+  return getManagerSidebarDataInternal_(getCurrentActorEmail(), getSpreadsheet());
+}
+
+function getManagerSidebarDataInternal_(actorOverride, ssOverride) {
+  var ss = getSpreadsheet(ssOverride);
   var config = loadConfig(ss);
+  var actor = actorOverride || getCurrentActorEmail();
+  assertManagerAuthorized_(ss, 'MANAGER_SIDEBAR', actor, config);
+
   var isDemo = String(config.DEMO_MODE).toUpperCase() === 'TRUE';
   var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
 
@@ -300,6 +307,7 @@ function getManagerSidebarData() {
         taskName: String(c.Task_Name || ''),
         assignedTo: String(c.Assigned_To || ''),
         dueDate: normalizeDateString(c.Due_Date),
+        ticketId: String(c.Ticket_ID || ''),
         verificationCode: String(c.Verification_Code || ''),
         evidenceUrl: String(c.Evidence_URL || ''),
         completedAt: compAt
@@ -314,6 +322,7 @@ if (typeof module !== 'undefined') {
     acknowledgeOverdueCycle: acknowledgeOverdueCycle,
     acknowledgeOverdueCycleInternal_: acknowledgeOverdueCycleInternal_,
     refreshManagerDashboard: refreshManagerDashboard,
-    getManagerSidebarData: getManagerSidebarData
+    getManagerSidebarData: getManagerSidebarData,
+    getManagerSidebarDataInternal_: getManagerSidebarDataInternal_
   };
 }

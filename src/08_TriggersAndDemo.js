@@ -2,9 +2,68 @@
  * AlloOps — Custom Menu, Inline Edit Handler, Time-Driven Triggers, & Demonstration Mode
  */
 
+/**
+ * Computes which AlloOps menu capabilities are visible for the given actor.
+ * Never treats an unknown/unauthenticated user as a manager.
+ */
+function buildRoleMenuDescriptor(actorEmail, ssOverride) {
+  var ss = getSpreadsheet(ssOverride);
+  var roleCtx = getUserRoleContext(actorEmail, ss);
+  if (roleCtx.isManager) {
+    return {
+      role: roleCtx.role,
+      showEmployeeSidebar: true,
+      showManagerSidebar: true,
+      showAdminMenu: true,
+      showDemoMenu: true,
+      showEmployeeRefreshOnly: false
+    };
+  }
+  if (roleCtx.role === 'EMPLOYEE') {
+    return {
+      role: 'EMPLOYEE',
+      showEmployeeSidebar: true,
+      showManagerSidebar: false,
+      showAdminMenu: false,
+      showDemoMenu: false,
+      showEmployeeRefreshOnly: true
+    };
+  }
+  return {
+    role: roleCtx.role,
+    showEmployeeSidebar: true,
+    showManagerSidebar: false,
+    showAdminMenu: false,
+    showDemoMenu: false,
+    showEmployeeRefreshOnly: false
+  };
+}
+
 function onOpen() {
   if (typeof SpreadsheetApp === 'undefined' || !SpreadsheetApp.getUi) return;
   var ui = SpreadsheetApp.getUi();
+  var desc = buildRoleMenuDescriptor(getCurrentActorEmail(), getSpreadsheet());
+  var root = ui.createMenu('AlloOps');
+
+  if (desc.showEmployeeSidebar) {
+    root.addItem('Open Employee Action Sidebar', 'showEmployeeSidebar');
+  }
+  if (desc.showManagerSidebar) {
+    root.addItem('Open Manager Review Sidebar', 'showManagerSidebar');
+  }
+
+  if (desc.showEmployeeRefreshOnly) {
+    root.addItem('Refresh My Task View', 'menuRefreshEmployeeDashboard');
+    root.addToUi();
+    return;
+  }
+
+  if (!desc.showManagerSidebar) {
+    root.addItem('Check My Access', 'menuCheckMyAccess');
+    root.addToUi();
+    return;
+  }
+
   var demoMenu = ui.createMenu('Demo & Testing')
     .addItem('Enable Demo Mode (Dry-Run)', 'menuEnableDemoMode')
     .addItem('Seed Demo Scenario', 'menuSeedDemoScenario')
@@ -24,19 +83,19 @@ function onOpen() {
 
   var adminMenu = ui.createMenu('Admin & Setup')
     .addItem('Run setupSystem() (Idempotent)', 'menuSetupSystem')
+    .addItem('Migrate Missing Configuration', 'menuMigrateConfig')
     .addItem('Install Time-Driven Triggers', 'menuInstallTriggers')
     .addItem('Remove AlloOps Triggers', 'menuRemoveTriggers')
     .addItem('Sync Employee Assignments', 'menuSyncEmployeeAssignments')
     .addItem('Sync Proof Type Changes', 'menuSyncProofTypeChanges')
+    .addItem('Sync Recurrence Changes', 'menuSyncRecurrenceChanges')
     .addItem('Inspect Deadlines (Dry-Run)', 'menuInspectDeadlines')
     .addItem('Repair Eligible Pending Deadlines', 'menuRepairDeadlines')
     .addSeparator()
     .addItem('Set Daily Mode: SELF_CONFIRMATION', 'menuSetDailySelfConfirm')
     .addItem('Set Daily Mode: EVIDENCE_REQUIRED', 'menuSetDailyEvidence');
 
-  ui.createMenu('AlloOps')
-    .addItem('Open Employee Action Sidebar', 'showEmployeeSidebar')
-    .addItem('Open Manager Review Sidebar', 'showManagerSidebar')
+  root
     .addSeparator()
     .addItem('Refresh Dashboards', 'menuRefreshDashboards')
     .addItem('Run SLA Monitor Now', 'menuRunSLAMonitor')
@@ -55,6 +114,9 @@ function showEmployeeSidebar() {
 }
 
 function showManagerSidebar() {
+  var ss = getSpreadsheet();
+  var config = loadConfig(ss);
+  assertManagerAuthorized_(ss, 'MANAGER_SIDEBAR', getCurrentActorEmail(), config);
   var html = HtmlService.createHtmlOutputFromFile('ManagerSidebar')
     .setTitle('AlloOps — Manager Review')
     .setWidth(380);
@@ -115,32 +177,126 @@ function handleSheetEdit(e, ssOverride) {
     return;
   }
 
-  // Task_Master sync: Assigned_To (col 3), Employee_Email (col 4), Proof_Type (col 8)
+  // Task_Master protection, timestamp management & sync: only authorized managers/admins may edit Task_Master
   if (sheet.getName() === SHEETS.TASK_MASTER) {
-    if (row >= 2 && (col === 3 || col === 4 || col === 8)) {
-      var taskId = String(sheet.getRange(row, 1).getValue() || '').trim();
-      if (!taskId) return;
-      try {
-        if (col === 8) {
-          var proofSync = withScriptLock(function () {
-            return syncProofTypeChangesInternal_(getCurrentActorEmail(), ss, taskId);
-          });
-          toastSafe_(ss, 'Synced Proof_Type on ' + proofSync.syncedCount + ' pending cycle(s) for ' + taskId + '.', 'AlloOps Proof Type Sync');
-        } else {
+    var startRow = e.range.getRow();
+    var endRow = e.range.getLastRow ? e.range.getLastRow() : startRow;
+    if (endRow < 2) return;
+    if (startRow < 2) startRow = 2;
+
+    var startCol = e.range.getColumn();
+    var endCol = e.range.getLastColumn ? e.range.getLastColumn() : startCol;
+    var tmCfg = loadConfig(ss);
+    var tmActor = getCurrentActorEmail();
+
+    try {
+      assertManagerAuthorized_(ss, 'TASK_MASTER_EDIT', tmActor, tmCfg);
+
+      // Protect system-managed Created_At (col 13) and Updated_At (col 14)
+      if (startCol >= 13 && endCol <= 14) {
+        if (startRow === endRow && startCol === endCol) {
+          e.range.setValue(e.oldValue !== undefined ? e.oldValue : '');
+        }
+        appendAuditLog(
+          ss,
+          tmActor,
+          'MANUAL_TIMESTAMP_EDIT_BLOCKED',
+          'TASK_MASTER',
+          'ROW_' + startRow,
+          { startCol: startCol, endCol: endCol },
+          String(tmCfg.DEMO_MODE).toUpperCase() === 'TRUE',
+          tmCfg
+        );
+        toastSafe_(ss, 'Created_At and Updated_At are system-managed and cannot be edited manually.', 'AlloOps Timestamp Protected');
+        return;
+      }
+
+      // Skip unchanged single-cell edits
+      if (startRow === endRow && startCol === endCol && e.oldValue !== undefined && e.value !== undefined && String(e.value) === String(e.oldValue)) {
+        return;
+      }
+
+      // Only columns 1..12 and 15 (Initial_Due_Date) are editable task attributes
+      if (startCol > 12 && !(startCol <= 15 && endCol >= 15)) return;
+
+      // Validate Initial_Due_Date (col 15) if edited
+      if (startCol <= 15 && endCol >= 15) {
+        for (var vr = startRow; vr <= endRow; vr++) {
+          var rawInitDue = sheet.getRange(vr, 15).getValue();
+          if (rawInitDue !== '' && rawInitDue !== null && rawInitDue !== undefined) {
+            var normInitDue = normalizeDateString(rawInitDue);
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(normInitDue)) {
+              throw new Error('Invalid Initial_Due_Date "' + rawInitDue + '". Expected YYYY-MM-DD date.');
+            }
+          }
+        }
+      }
+
+      var realNowStr = formatTimestampIST(new Date());
+      var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+      var allCycles = tcSheet ? readSheetObjects(tcSheet) : [];
+      var cyclesExistByTask = {};
+      allCycles.forEach(function (c) {
+        if (c.Task_ID) cyclesExistByTask[String(c.Task_ID).trim()] = true;
+      });
+
+      var isDemoFlag = String(tmCfg.DEMO_MODE).toUpperCase() === 'TRUE';
+      for (var r = startRow; r <= endRow; r++) {
+        var taskId = String(sheet.getRange(r, 1).getValue() || '').trim();
+        var taskName = String(sheet.getRange(r, 2).getValue() || '').trim();
+        if (!taskId || !taskName) continue;
+
+        var curCreated = sheet.getRange(r, 13).getValue();
+        var curUpdated = sheet.getRange(r, 14).getValue();
+
+        // Populate Created_At only for genuinely new tasks (no Created_At, no Updated_At, no prior cycles)
+        if (!curCreated && !curUpdated && !cyclesExistByTask[taskId]) {
+          sheet.getRange(r, 13).setValue(realNowStr);
+        }
+        // Always update Updated_At using actual Asia/Kolkata system time
+        sheet.getRange(r, 14).setValue(realNowStr);
+
+        appendAuditLog(
+          ss,
+          tmActor,
+          'TASK_MASTER_UPDATED',
+          'TASK',
+          taskId,
+          { row: r, startCol: startCol, endCol: endCol },
+          isDemoFlag,
+          tmCfg
+        );
+
+        if (startCol <= 4 && endCol >= 3) {
           var syncRes = withScriptLock(function () {
-            return syncEmployeeAssignmentsInternal_(getCurrentActorEmail(), ss, taskId);
+            return syncEmployeeAssignmentsInternal_(tmActor, ss, taskId);
           });
           toastSafe_(ss, 'Synced ' + syncRes.syncedCount + ' cycle(s) for ' + taskId + '.', 'AlloOps Assignment Sync');
         }
-      } catch (syncErr) {
-        // Revert unauthorized or failed edit
+        if (startCol <= 8 && endCol >= 8) {
+          var proofSync = withScriptLock(function () {
+            return syncProofTypeChangesInternal_(tmActor, ss, taskId);
+          });
+          toastSafe_(ss, 'Synced Proof_Type on ' + proofSync.syncedCount + ' pending cycle(s) for ' + taskId + '.', 'AlloOps Proof Type Sync');
+        }
+        if ((startCol <= 7 && endCol >= 5) || (startCol <= 10 && endCol >= 10) || (startCol <= 15 && endCol >= 15)) {
+          var recSync = withScriptLock(function () {
+            return syncRecurrenceConfigChangesInternal_(tmActor, ss, taskId);
+          });
+          if (recSync.reconciledCount > 0) {
+            toastSafe_(ss, 'Reconciled ' + recSync.reconciledCount + ' upcoming cycle(s) for ' + taskId + '.', 'AlloOps Recurrence Sync');
+          }
+        }
+      }
+    } catch (tmErr) {
+      if (startRow === endRow && startCol === endCol) {
         if (e.oldValue !== undefined) {
           e.range.setValue(e.oldValue);
         } else {
           e.range.setValue('');
         }
-        toastSafe_(ss, syncErr.message || String(syncErr), 'AlloOps Sync Reverted');
       }
+      toastSafe_(ss, tmErr.message || String(tmErr), 'AlloOps Task_Master Reverted');
     }
     return;
   }
@@ -378,18 +534,46 @@ function resetDemoData(ssOverride) {
 
 // ==================== MENU WRAPPERS ====================
 
+function assertAdminMenuAuthorized_(actionName) {
+  var ss = getSpreadsheet();
+  var config = loadConfig(ss);
+  assertManagerAuthorized_(ss, 'MENU:' + actionName, getCurrentActorEmail(), config);
+}
+
+function menuCheckMyAccess() {
+  var roleCtx = getUserRoleContext(getCurrentActorEmail(), getSpreadsheet());
+  var msg = roleCtx.isAuthenticated
+    ? ('Signed in as: ' + roleCtx.email + '\nRole: ' + roleCtx.role)
+    : 'User identity unavailable from Google Session. Sign in with an authorized Google account.';
+  SpreadsheetApp.getUi().alert(msg);
+}
+
+function menuRefreshEmployeeDashboard() {
+  refreshEmployeeDashboard();
+  toastSafe_(getSpreadsheet(), 'Employee task view refreshed.', 'AlloOps');
+}
+
 function menuSetupSystem() {
+  assertAdminMenuAuthorized_('setupSystem');
   var res = setupSystem();
   SpreadsheetApp.getUi().alert(res.message);
 }
 
+function menuMigrateConfig() {
+  assertAdminMenuAuthorized_('migrateConfig');
+  var res = migrateMissingConfig();
+  SpreadsheetApp.getUi().alert(res.message);
+}
+
 function menuRefreshDashboards() {
+  assertAdminMenuAuthorized_('refreshDashboards');
   refreshEmployeeDashboard();
   refreshManagerDashboard();
   toastSafe_(getSpreadsheet(), 'Dashboards refreshed.', 'AlloOps');
 }
 
 function menuRunSLAMonitor() {
+  assertAdminMenuAuthorized_('runSLAMonitor');
   var res = runSLAMonitor();
   SpreadsheetApp.getUi().alert(
     'SLA Monitor Complete:\n' +
@@ -402,6 +586,7 @@ function menuRunSLAMonitor() {
 }
 
 function menuGenerateCycles() {
+  assertAdminMenuAuthorized_('generateCycles');
   var res = generateCyclesForAllTasks();
   refreshEmployeeDashboard();
   refreshManagerDashboard();
@@ -409,21 +594,25 @@ function menuGenerateCycles() {
 }
 
 function menuEnableDemoMode() {
+  assertAdminMenuAuthorized_('enableDemoMode');
   enableDemoMode();
   SpreadsheetApp.getUi().alert('Demo Mode enabled (DRY_RUN_MODE=TRUE).');
 }
 
 function menuDisableDemoMode() {
+  assertAdminMenuAuthorized_('disableDemoMode');
   disableDemoMode();
   SpreadsheetApp.getUi().alert('Returned to LIVE Mode.');
 }
 
 function menuSeedDemoScenario() {
+  assertAdminMenuAuthorized_('seedDemoScenario');
   var res = seedDemoScenario();
   SpreadsheetApp.getUi().alert(res.message);
 }
 
 function menuAdvanceDemoTime65Min() {
+  assertAdminMenuAuthorized_('advanceDemoTime65Min');
   var ss = getSpreadsheet();
   var config = loadConfig(ss);
   var now = getNow(config);
@@ -439,16 +628,19 @@ function menuAdvanceDemoTime65Min() {
 }
 
 function menuResetDemoData() {
+  assertAdminMenuAuthorized_('resetDemoData');
   var res = resetDemoData();
   SpreadsheetApp.getUi().alert(res.message);
 }
 
 function menuInstallTriggers() {
+  assertAdminMenuAuthorized_('installTriggers');
   var res = installTriggers();
   SpreadsheetApp.getUi().alert(res.message);
 }
 
 function menuRemoveTriggers() {
+  assertAdminMenuAuthorized_('removeTriggers');
   removeTriggers();
   SpreadsheetApp.getUi().alert('AlloOps triggers removed.');
 }
@@ -463,10 +655,21 @@ function menuSyncEmployeeAssignments() {
 }
 
 function menuSyncProofTypeChanges() {
+  assertAdminMenuAuthorized_('syncProofTypeChanges');
   var res = syncProofTypeChanges();
   SpreadsheetApp.getUi().alert(
     'Proof Type Sync Complete:\n' +
     'Updated Eligible PENDING Cycles: ' + res.syncedCount + '\n' +
+    'Preserved/Skipped Cycles: ' + res.skippedCount
+  );
+}
+
+function menuSyncRecurrenceChanges() {
+  assertAdminMenuAuthorized_('syncRecurrenceChanges');
+  var res = syncRecurrenceConfigChanges();
+  SpreadsheetApp.getUi().alert(
+    'Recurrence Config Sync Complete:\n' +
+    'Reconciled Future PENDING Cycles: ' + res.reconciledCount + '\n' +
     'Preserved/Skipped Cycles: ' + res.skippedCount
   );
 }
@@ -505,24 +708,27 @@ function menuRepairDeadlines() {
 }
 
 function menuSetDailySelfConfirm() {
+  assertAdminMenuAuthorized_('setDailySelfConfirm');
   setDailyCompletionMethod(PROOF_TYPE.SELF_CONFIRMATION);
   SpreadsheetApp.getUi().alert('Daily task mode set to SELF_CONFIRMATION.');
 }
 
 function menuSetDailyEvidence() {
+  assertAdminMenuAuthorized_('setDailyEvidence');
   setDailyCompletionMethod(PROOF_TYPE.EVIDENCE_REQUIRED);
   SpreadsheetApp.getUi().alert('Daily task mode set to EVIDENCE_REQUIRED.');
 }
 
 function menuRunLiveTests() {
+  assertAdminMenuAuthorized_('runLiveTests');
   var report = runLiveIntegrationTests();
   SpreadsheetApp.getUi().alert(report.summaryText);
 }
 
-function menuRunLiveTestBatch1() { showBatchResult_(runLiveTestBatch('BATCH_1')); }
-function menuRunLiveTestBatch2() { showBatchResult_(runLiveTestBatch('BATCH_2')); }
-function menuRunLiveTestBatch3() { showBatchResult_(runLiveTestBatch('BATCH_3')); }
-function menuRunLiveTestBatch4() { showBatchResult_(runLiveTestBatch('BATCH_4')); }
+function menuRunLiveTestBatch1() { assertAdminMenuAuthorized_('runLiveTestBatch1'); showBatchResult_(runLiveTestBatch('BATCH_1')); }
+function menuRunLiveTestBatch2() { assertAdminMenuAuthorized_('runLiveTestBatch2'); showBatchResult_(runLiveTestBatch('BATCH_2')); }
+function menuRunLiveTestBatch3() { assertAdminMenuAuthorized_('runLiveTestBatch3'); showBatchResult_(runLiveTestBatch('BATCH_3')); }
+function menuRunLiveTestBatch4() { assertAdminMenuAuthorized_('runLiveTestBatch4'); showBatchResult_(runLiveTestBatch('BATCH_4')); }
 
 function showBatchResult_(r) {
   SpreadsheetApp.getUi().alert(
@@ -534,15 +740,18 @@ function showBatchResult_(r) {
 }
 
 function menuViewLiveTestReport() {
+  assertAdminMenuAuthorized_('viewLiveTestReport');
   SpreadsheetApp.getUi().alert(getConsolidatedLiveTestReport().summaryText);
 }
 
 function menuClearLiveTestResults() {
+  assertAdminMenuAuthorized_('clearLiveTestResults');
   var res = clearLiveTestResults();
   SpreadsheetApp.getUi().alert(res.message);
 }
 
 function menuRecoverLiveTestState() {
+  assertAdminMenuAuthorized_('recoverLiveTestState');
   var res = recoverInterruptedLiveTest_();
   SpreadsheetApp.getUi().alert(res.message);
 }
@@ -558,6 +767,8 @@ if (typeof module !== 'undefined') {
   module.exports = {
     onOpen: onOpen,
     onEdit: onEdit,
+    buildRoleMenuDescriptor: buildRoleMenuDescriptor,
+    showManagerSidebar: showManagerSidebar,
     handleSheetEdit: handleSheetEdit,
     scheduledRunSLAMonitor: scheduledRunSLAMonitor,
     scheduledGenerateCycles: scheduledGenerateCycles,

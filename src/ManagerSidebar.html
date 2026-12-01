@@ -88,7 +88,7 @@
             card.className = 'card';
             card.innerHTML =
               '<div><strong>' + esc(c.taskName) + '</strong> (' + esc(c.assignedTo) + ')</div>' +
-              '<div class="meta">Cycle: ' + esc(c.cycleId) + ' | Code: <strong>' + esc(c.verificationCode) + '</strong></div>' +
+              '<div class="meta">Cycle: ' + esc(c.cycleId) + (c.ticketId ? (' | Ticket: <strong>' + esc(c.ticketId) + '</strong>') : '') + ' | Code: <strong>' + esc(c.verificationCode) + '</strong></div>' +
               '<div class="meta"><a href="' + esc(c.evidenceUrl) + '" target="_blank">View Screenshot in Google Drive</a></div>' +
               '<input type="text" id="rev_' + esc(c.cycleId) + '" placeholder="Review notes (required if rejecting)">' +
               '<div class="btn-row">' +

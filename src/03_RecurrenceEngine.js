@@ -12,6 +12,10 @@ function calculateNextDueDate(task, referenceDateStr, config) {
   if (isNaN(days) || days < 1) days = 1;
 
   if (!referenceDateStr) {
+    var initDue = normalizeDateString(task.Initial_Due_Date);
+    if (initDue && /^\d{4}-\d{2}-\d{2}$/.test(initDue)) {
+      return getSameOrNextWorkingDay(initDue, config);
+    }
     var todayStr = formatDateIST(getNow(config));
     return getSameOrNextWorkingDay(todayStr, config);
   }
@@ -99,7 +103,8 @@ function buildCycleObject(task, dueDateStr, config, isDemo) {
     Is_Demo: isDemo ? 'TRUE' : 'FALSE',
     Created_At: nowStr,
     Updated_At: nowStr,
-    Original_Proof_Type: proofType
+    Original_Proof_Type: proofType,
+    Overdue_Evidence_Required: 'FALSE'
   };
 }
 
@@ -161,9 +166,13 @@ function generateCyclesForAllTasksInternal_(ss, options) {
         var latestDueDate = normalizeDateString(latest.Due_Date);
         var recMode = String(task.Recurrence_Mode || RECURRENCE_MODE.FIXED_SCHEDULE).trim().toUpperCase();
 
-        if (isCycleSatisfiedForRecurrence(latest.Status)) {
+        if (
+          latest.Status === CYCLE_STATUS.COMPLETED ||
+          latest.Status === CYCLE_STATUS.EVIDENCE_VERIFIED ||
+          (recMode !== RECURRENCE_MODE.COMPLETION_BASED && latest.Status === CYCLE_STATUS.EVIDENCE_SUBMITTED)
+        ) {
           if (recMode === RECURRENCE_MODE.COMPLETION_BASED) {
-            var compDateStr = latest.Completed_At ? formatDateIST(new Date(latest.Completed_At)) : todayStr;
+            var compDateStr = latest.Completed_At ? normalizeDateString(new Date(latest.Completed_At)) : todayStr;
             nextDueDate = calculateNextDueDate(task, compDateStr, config);
           } else {
             // FIXED_SCHEDULE: advance from previous Due_Date; if completed very late, step forward to >= todayStr
@@ -631,9 +640,12 @@ function upgradeCycleToOverdueEvidenceIfNeeded_(ss, tcSheet, cycle, config, acto
   }
 
   if (!cycle.Original_Proof_Type) {
-    cycle.Original_Proof_Type = policy.originalProofType || PROOF_TYPE.SELF_CONFIRMATION;
+    cycle.Original_Proof_Type = policy.originalProofType || String(cycle.Proof_Type || '').trim().toUpperCase();
   }
-  cycle.Proof_Type = PROOF_TYPE.EVIDENCE_REQUIRED;
+  cycle.Overdue_Evidence_Required = 'TRUE';
+  if (cycle.Original_Proof_Type === PROOF_TYPE.SELF_CONFIRMATION) {
+    cycle.Proof_Type = PROOF_TYPE.EVIDENCE_REQUIRED;
+  }
   if (!cycle.Verification_Code) {
     cycle.Verification_Code = generateVerificationCode(cycle.Cycle_ID);
   }
@@ -655,7 +667,8 @@ function upgradeCycleToOverdueEvidenceIfNeeded_(ss, tcSheet, cycle, config, acto
     {
       taskId: cycle.Task_ID,
       originalProofType: cycle.Original_Proof_Type,
-      effectiveProofType: cycle.Proof_Type,
+      effectiveProofType: policy.effectiveProofType,
+      overdueEvidenceRequired: 'TRUE',
       verificationCode: cycle.Verification_Code
     },
     String(cycle.Is_Demo).toUpperCase() === 'TRUE',
@@ -663,6 +676,195 @@ function upgradeCycleToOverdueEvidenceIfNeeded_(ss, tcSheet, cycle, config, acto
   );
 
   return true;
+}
+
+/**
+ * Safely reconciles untouched future PENDING cycles when Recurrence_Type, Recurrence_Days,
+ * Recurrence_Mode, or Deadline_Time changes in Task_Master.
+ * Preserves completed, overdue, alerted/escalated, and evidence-submitted obligations.
+ * Prevents duplicate Cycle_IDs.
+ */
+function syncRecurrenceConfigChanges(taskIdFilter) {
+  return withScriptLock(function () {
+    return syncRecurrenceConfigChangesInternal_(getCurrentActorEmail(), getSpreadsheet(), taskIdFilter);
+  });
+}
+
+function syncRecurrenceConfigChangesInternal_(actorOverride, ssOverride, taskIdFilter) {
+  var ss = getSpreadsheet(ssOverride);
+  var config = loadConfig(ss);
+  var actor = actorOverride || getCurrentActorEmail();
+
+  if (typeof assertManagerAuthorized_ === 'function') {
+    assertManagerAuthorized_(ss, taskIdFilter || 'TASK_MASTER', actor, config);
+  }
+
+  var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
+  var tcSheet = ss.getSheetByName(SHEETS.TASK_CYCLES);
+  if (!tmSheet || !tcSheet) {
+    throw new Error('Required sheets missing. Run setupSystem() first.');
+  }
+
+  var tasks = readSheetObjects(tmSheet);
+  var taskMap = {};
+  tasks.forEach(function (t) {
+    if (t.Task_ID) taskMap[String(t.Task_ID).trim()] = t;
+  });
+
+  var allCycles = readSheetObjects(tcSheet);
+  var todayStr = formatDateIST(getNow(config));
+  var realNowStr = formatTimestampIST(new Date());
+  var existingById = {};
+  var cyclesByTaskAndMode = {};
+
+  allCycles.forEach(function (c) {
+    var cid = String(c.Cycle_ID || '').trim();
+    if (cid) existingById[cid] = true;
+    var key = String(c.Task_ID || '').trim() + '::' + (String(c.Is_Demo).toUpperCase() === 'TRUE' ? 'DEMO' : 'LIVE');
+    if (!cyclesByTaskAndMode[key]) cyclesByTaskAndMode[key] = [];
+    cyclesByTaskAndMode[key].push(c);
+  });
+
+  var reconciledIds = [];
+  var skippedIds = [];
+
+  Object.keys(cyclesByTaskAndMode).forEach(function (groupKey) {
+    var taskId = groupKey.split('::')[0];
+    if (taskIdFilter && taskId !== String(taskIdFilter).trim()) return;
+    var task = taskMap[taskId];
+    if (!task) return;
+
+    var groupCycles = cyclesByTaskAndMode[groupKey].slice().sort(function (a, b) {
+      return normalizeDateString(a.Due_Date).localeCompare(normalizeDateString(b.Due_Date));
+    });
+
+    var recMode = String(task.Recurrence_Mode || RECURRENCE_MODE.FIXED_SCHEDULE).trim().toUpperCase();
+    var deadlineTime = normalizeTimeString(
+      (task.Deadline_Time !== undefined && task.Deadline_Time !== null && task.Deadline_Time !== '')
+        ? task.Deadline_Time
+        : (config.TASK_DEADLINE_TIME || '17:00'),
+      '17:00'
+    );
+
+    for (var i = 0; i < groupCycles.length; i++) {
+      var cycle = groupCycles[i];
+      var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
+      var curDueDate = normalizeDateString(cycle.Due_Date);
+
+      var hasActivity = !!(
+        cycle.Completed_At ||
+        cycle.Completed_By ||
+        cycle.Ticket_ID ||
+        cycle.Evidence_File_ID ||
+        cycle.Evidence_URL
+      );
+      var isAlertedOrEscalated =
+        String(cycle.Manager_Alert_Sent).toUpperCase() === 'TRUE' ||
+        String(cycle.Leadership_Escalated).toUpperCase() === 'TRUE';
+
+      var isEligibleFuturePending =
+        cycle.Status === CYCLE_STATUS.PENDING &&
+        curDueDate > todayStr &&
+        !hasActivity &&
+        !isAlertedOrEscalated;
+
+      if (!isEligibleFuturePending) {
+        if (cycle.Status !== CYCLE_STATUS.COMPLETED && cycle.Status !== CYCLE_STATUS.EVIDENCE_VERIFIED) {
+          skippedIds.push(cycle.Cycle_ID);
+        }
+        continue;
+      }
+
+      var newDueDate = null;
+      if (i > 0) {
+        var prev = groupCycles[i - 1];
+        var refDate = (recMode === RECURRENCE_MODE.COMPLETION_BASED && prev.Completed_At)
+          ? normalizeDateString(new Date(prev.Completed_At))
+          : normalizeDateString(prev.Due_Date);
+        var candidate = calculateNextDueDate(task, refDate, config);
+        var guard = 0;
+        while (candidate < todayStr && guard < 100) {
+          candidate = calculateNextDueDate(task, candidate, config);
+          guard++;
+        }
+        newDueDate = candidate;
+      } else {
+        newDueDate = calculateNextDueDate(task, null, config);
+      }
+
+      var newDueTs = formatTimestampIST(parseDateTimeIST(newDueDate, deadlineTime));
+      var curDueTs = (cycle.Due_Timestamp instanceof Date && !isNaN(cycle.Due_Timestamp.getTime()))
+        ? formatTimestampIST(cycle.Due_Timestamp)
+        : String(cycle.Due_Timestamp || '').trim();
+
+      if (newDueDate === curDueDate && newDueTs === curDueTs) {
+        continue;
+      }
+
+      var oldCycleId = String(cycle.Cycle_ID || '').trim();
+      var newCycleId = generateDeterministicCycleId(task.Task_ID, newDueDate, isDemo);
+      if (newCycleId !== oldCycleId && existingById[newCycleId]) {
+        skippedIds.push(oldCycleId);
+        appendAuditLog(
+          ss,
+          actor,
+          'CYCLE_RECURRENCE_SKIPPED_DUPLICATE',
+          'CYCLE',
+          oldCycleId,
+          { taskId: taskId, targetCycleId: newCycleId },
+          isDemo,
+          config
+        );
+        continue;
+      }
+
+      delete existingById[oldCycleId];
+      existingById[newCycleId] = true;
+
+      cycle.Cycle_ID = newCycleId;
+      cycle.Period_Key = newDueDate;
+      cycle.Due_Date = newDueDate;
+      cycle.Due_Timestamp = newDueTs;
+      if (cycle.Verification_Code) {
+        cycle.Verification_Code = generateVerificationCode(newCycleId);
+      }
+      cycle.Updated_At = realNowStr;
+
+      writeSheetRowByIndex(tcSheet, HEADERS.TASK_CYCLES, cycle._rowIndex, cycle);
+      reconciledIds.push(newCycleId);
+
+      appendAuditLog(
+        ss,
+        actor,
+        'CYCLE_RECURRENCE_RECONCILED',
+        'CYCLE',
+        newCycleId,
+        {
+          taskId: taskId,
+          oldCycleId: oldCycleId,
+          oldDueDate: curDueDate,
+          newDueDate: newDueDate,
+          oldDueTimestamp: curDueTs,
+          newDueTimestamp: newDueTs
+        },
+        isDemo,
+        config
+      );
+    }
+  });
+
+  if (reconciledIds.length > 0) {
+    if (typeof refreshEmployeeDashboard === 'function') refreshEmployeeDashboard(ss);
+    if (typeof refreshManagerDashboard === 'function') refreshManagerDashboard(ss);
+  }
+
+  return {
+    ok: true,
+    reconciledCount: reconciledIds.length,
+    skippedCount: skippedIds.length,
+    reconciledCycleIds: reconciledIds,
+    skippedCycleIds: skippedIds
+  };
 }
 
 if (typeof module !== 'undefined') {
@@ -678,6 +880,8 @@ if (typeof module !== 'undefined') {
     syncEmployeeAssignmentsInternal_: syncEmployeeAssignmentsInternal_,
     syncProofTypeChanges: syncProofTypeChanges,
     syncProofTypeChangesInternal_: syncProofTypeChangesInternal_,
+    syncRecurrenceConfigChanges: syncRecurrenceConfigChanges,
+    syncRecurrenceConfigChangesInternal_: syncRecurrenceConfigChangesInternal_,
     upgradeCycleToOverdueEvidenceIfNeeded_: upgradeCycleToOverdueEvidenceIfNeeded_,
     inspectAndRepairDeadlines: inspectAndRepairDeadlines,
     inspectAndRepairDeadlinesInternal_: inspectAndRepairDeadlinesInternal_

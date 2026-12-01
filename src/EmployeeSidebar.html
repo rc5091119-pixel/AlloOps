@@ -66,14 +66,27 @@
 
         var sel = document.getElementById('empFilter');
         var current = sel.value || 'ALL';
-        sel.innerHTML = '<option value="ALL">ALL</option>';
-        (data.employees || []).forEach(function(e) {
-          var opt = document.createElement('option');
-          opt.value = e;
-          opt.textContent = e;
-          if (e === current) opt.selected = true;
-          sel.appendChild(opt);
-        });
+        if (data.role === 'EMPLOYEE') {
+          sel.innerHTML = '';
+          (data.employees || ['My Tasks']).forEach(function(e) {
+            var opt = document.createElement('option');
+            opt.value = e;
+            opt.textContent = e;
+            opt.selected = true;
+            sel.appendChild(opt);
+          });
+          sel.disabled = true;
+        } else {
+          sel.disabled = false;
+          sel.innerHTML = '<option value="ALL">ALL</option>';
+          (data.employees || []).forEach(function(e) {
+            var opt = document.createElement('option');
+            opt.value = e;
+            opt.textContent = e;
+            if (e === current) opt.selected = true;
+            sel.appendChild(opt);
+          });
+        }
 
         var container = document.getElementById('taskList');
         if (!data.cycles || data.cycles.length === 0) {
@@ -98,6 +111,13 @@
             html += '<label>Ticket ID</label>' +
               '<input type="text" id="tkt_' + escapeHtml(c.cycleId) + '" placeholder="e.g. TKT-1042">' +
               '<button onclick="submitTicket(\'' + escapeHtml(c.cycleId) + '\')">Submit Ticket Completion</button>';
+          } else if (c.proofType === 'TICKET_ID_AND_EVIDENCE') {
+            html += '<div class="meta" style="color:#B3261E;">Overdue portal task requires BOTH a valid Ticket ID and screenshot evidence with this code:</div>' +
+              '<label>Ticket ID</label>' +
+              '<input type="text" id="tkt_' + escapeHtml(c.cycleId) + '" value="' + escapeHtml(c.ticketId || '') + '" placeholder="e.g. TKT-1042">' +
+              '<div class="code-box">' + escapeHtml(c.verificationCode) + '</div>' +
+              '<input type="file" id="file_' + escapeHtml(c.cycleId) + '" accept="image/png,image/jpeg,image/webp,application/pdf">' +
+              '<button onclick="submitEvidence(\'' + escapeHtml(c.cycleId) + '\', true)">Submit Ticket ID &amp; Screenshot Evidence</button>';
           } else if (c.proofType === 'SELF_CONFIRMATION') {
             html += '<div class="meta">Confirm that you shared today\'s operational update in WhatsApp.</div>' +
               '<button onclick="submitSelf(\'' + escapeHtml(c.cycleId) + '\')">Confirm Daily Update Sent</button>';
@@ -105,7 +125,7 @@
             html += '<div class="meta">Include this verification code in your WhatsApp update, then upload the screenshot:</div>' +
               '<div class="code-box">' + escapeHtml(c.verificationCode) + '</div>' +
               '<input type="file" id="file_' + escapeHtml(c.cycleId) + '" accept="image/png,image/jpeg,image/webp,application/pdf">' +
-              '<button onclick="submitEvidence(\'' + escapeHtml(c.cycleId) + '\')">Upload Screenshot Evidence</button>';
+              '<button onclick="submitEvidence(\'' + escapeHtml(c.cycleId) + '\', false)">Upload Screenshot Evidence</button>';
           }
 
           card.innerHTML = html;
@@ -137,7 +157,16 @@
         .submitDailySelfConfirmation(cycleId);
     }
 
-    function submitEvidence(cycleId) {
+    function submitEvidence(cycleId, includeTicket) {
+      var ticketVal = '';
+      if (includeTicket) {
+        var tktEl = document.getElementById('tkt_' + cycleId);
+        ticketVal = tktEl ? String(tktEl.value || '').trim() : '';
+        if (!ticketVal) {
+          showMsg('Please enter a valid Ticket ID before uploading evidence.', true);
+          return;
+        }
+      }
       var input = document.getElementById('file_' + cycleId);
       if (!input.files || !input.files[0]) {
         showMsg('Please select a screenshot file first.', true);
@@ -156,6 +185,7 @@
           .withFailureHandler(function(e) { showMsg(e.message || e, true); })
           .submitEvidenceCompletion({
             cycleId: cycleId,
+            ticketId: ticketVal,
             fileName: file.name,
             mimeType: file.type || 'image/png',
             base64Data: base64

@@ -14,7 +14,9 @@ class MockRange {
     this.numCols = numCols;
   }
   getRow() { return this.row; }
+  getLastRow() { return this.row + this.numRows - 1; }
   getColumn() { return this.col; }
+  getLastColumn() { return this.col + this.numCols - 1; }
   getSheet() { return this.sheet; }
   getValue() { return this.sheet._getCell(this.row, this.col); }
   setValue(val) {
@@ -57,7 +59,18 @@ class MockRange {
     }
     return this;
   }
-  setDataValidation() { return this; }
+  setDataValidation(rule) {
+    if (!this.sheet._validations) this.sheet._validations = {};
+    for (let r = 0; r < this.numRows; r++) {
+      for (let c = 0; c < this.numCols; c++) {
+        this.sheet._validations[(this.row + r) + ':' + (this.col + c)] = rule;
+      }
+    }
+    return this;
+  }
+  getDataValidation() {
+    return (this.sheet._validations && this.sheet._validations[this.row + ':' + this.col]) || null;
+  }
   insertCheckboxes() {
     if (!this.sheet._checkboxes) this.sheet._checkboxes = {};
     for (let r = 0; r < this.numRows; r++) {
@@ -77,6 +90,7 @@ class MockRange {
   setFontStyle() { return this; }
   setHorizontalAlignment() { return this; }
   setVerticalAlignment() { return this; }
+  setNumberFormat() { return this; }
 }
 
 class MockSheet {
@@ -236,8 +250,11 @@ function createGasContext(options = {}) {
     SpreadsheetApp: {
       getActiveSpreadsheet: () => ss,
       newDataValidation: () => ({
-        requireValueInList: () => ({
-          setAllowInvalid: () => ({ build: () => ({}) })
+        requireValueInList: (vals) => ({
+          setAllowInvalid: () => ({ build: () => ({ values: vals }) })
+        }),
+        requireDate: () => ({
+          setAllowInvalid: () => ({ build: () => ({ type: 'DATE' }) })
         })
       }),
       newConditionalFormatRule: null

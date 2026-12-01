@@ -165,9 +165,17 @@ test('Test 4 & Test 5 — Same-day manager alert, manager acknowledgement (does 
   assert.equal(ack.ackStatus, 'ACKNOWLEDGED');
   assert.equal(ack.underlyingStatus, 'OVERDUE');
 
-  // Employee B subsequently completes the task -> closes cycle and prevents resolution escalation
-  const comp = ctx.withScriptLock(() => ctx.submitTicketCompletionInternal_(cycleB.Cycle_ID, 'TKT-LATE-200', 'employee.b@example.com', ss));
-  assert.equal(comp.status, 'COMPLETED');
+  // Employee B subsequently completes the overdue task (with Ticket ID + screenshot evidence under REQUIRE_EVIDENCE_ON_OVERDUE=TRUE) -> manager approves -> closes cycle
+  const comp = ctx.withScriptLock(() => ctx.submitEvidenceCompletionInternal_({
+    cycleId: cycleB.Cycle_ID,
+    ticketId: 'TKT-LATE-200',
+    fileName: 'late_portal_proof.png',
+    mimeType: 'image/png',
+    base64Data: Buffer.from('late-proof').toString('base64')
+  }, 'employee.b@example.com', ss));
+  assert.equal(comp.status, 'EVIDENCE_SUBMITTED');
+  const verified = ctx.withScriptLock(() => ctx.reviewEvidenceInternal_(cycleB.Cycle_ID, 'APPROVE', 'Verified', 'manager@allo.test', ss));
+  assert.equal(verified.status, 'EVIDENCE_VERIFIED');
 });
 
 test('Test 6 & Test 7 — Leadership escalation on missing manager ack (60m) and resolution SLA (11:00 AM next working day)', () => {
@@ -217,23 +225,38 @@ test('Test 8 — Duplicate prevention: repeated runs create zero duplicate cycle
   assert.equal(sentEmails.length, emailCountAfterFirst);
   assert.equal(ctx.readSheetObjects(ss.getSheetByName('Task_Cycles')).length, cycleCountAfterFirst);
 
-  // Duplicate completion attempt is blocked
+  // Duplicate completion attempt is blocked (using combined Ticket+Evidence for overdue task)
   const cycleB = ctx.readSheetObjects(ss.getSheetByName('Task_Cycles')).find((c) => c.Task_ID === 'TASK-002');
-  ctx.withScriptLock(() => ctx.submitTicketCompletionInternal_(cycleB.Cycle_ID, 'TKT-ONCE-1', 'employee.b@example.com', ss));
-  assert.throws(() => ctx.withScriptLock(() => ctx.submitTicketCompletionInternal_(cycleB.Cycle_ID, 'TKT-TWICE-2', 'employee.b@example.com', ss)));
+  ctx.withScriptLock(() => ctx.submitEvidenceCompletionInternal_({
+    cycleId: cycleB.Cycle_ID,
+    ticketId: 'TKT-ONCE-1',
+    fileName: 'once.png',
+    mimeType: 'image/png',
+    base64Data: Buffer.from('once').toString('base64')
+  }, 'employee.b@example.com', ss));
+  assert.throws(() => ctx.withScriptLock(() => ctx.submitEvidenceCompletionInternal_({
+    cycleId: cycleB.Cycle_ID,
+    ticketId: 'TKT-TWICE-2',
+    fileName: 'twice.png',
+    mimeType: 'image/png',
+    base64Data: Buffer.from('twice').toString('base64')
+  }, 'employee.b@example.com', ss)));
 });
 
 test('Edge cases: Invalid Ticket ID, Unauthorized actions, MailApp retry, Lock contention, and Demo reset', () => {
-  const env = setupLiveWithTime('2026-12-01T17:15:00+05:30');
+  const env = setupLiveWithTime('2026-12-01T12:00:00+05:30');
   const { ctx, ss, sentEmails, setMailFailCount, setLockShouldFail } = env;
   ctx.generateCyclesForAllTasks();
 
   const tcSheet = ss.getSheetByName('Task_Cycles');
   const cycleB = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-002');
 
-  // Invalid Ticket ID
+  // Invalid Ticket ID (checked before deadline)
   assert.throws(() => ctx.withScriptLock(() => ctx.submitTicketCompletionInternal_(cycleB.Cycle_ID, 'ab', 'employee.b@example.com', ss)), /Invalid Ticket ID/);
   assert.throws(() => ctx.withScriptLock(() => ctx.submitTicketCompletionInternal_(cycleB.Cycle_ID, '', 'employee.b@example.com', ss)), /Invalid Ticket ID/);
+
+  // Advance past 17:00 deadline for SLA MailApp retry test
+  ctx.setConfigValue(ss, 'DEMO_SIMULATED_NOW', '2026-12-01T17:15:00+05:30');
 
   // Unauthorized employee completion
   assert.throws(() => ctx.withScriptLock(() => ctx.submitTicketCompletionInternal_(cycleB.Cycle_ID, 'TKT-1234', 'employee.c@example.com', ss)), /Unauthorized/);
@@ -444,7 +467,7 @@ test('Regression: Public sidebar entry points reject anonymous users by default 
 
 test('Regression: Sidebar data payloads convert Date cells to JSON-safe strings for google.script.run', () => {
   const env = setupLiveWithTime('2026-12-01T17:15:00+05:30', 'employee.a@example.com');
-  const { ctx, ss } = env;
+  const { ctx, ss, setActiveUser } = env;
   ctx.setDailyCompletionMethod('EVIDENCE_REQUIRED', ss);
   ctx.generateCyclesForAllTasks();
 
@@ -467,6 +490,7 @@ test('Regression: Sidebar data payloads convert Date cells to JSON-safe strings 
   evRow.Completed_At = new Date(Date.UTC(2026, 11, 1, 11, 0, 0));
   ctx.appendSheetObject(tcSheet, ctx.HEADERS.TASK_CYCLES, evRow);
 
+  setActiveUser('manager@allo.test');
   const mgrData = ctx.getManagerSidebarData();
   assert.ok(mgrData.overdueQueue.length >= 1);
   assert.ok(mgrData.evidenceQueue.length >= 1);
@@ -486,6 +510,7 @@ test('Regression: Sidebar data payloads convert Date cells to JSON-safe strings 
   assert.equal(mgrRoundTrip.overdueQueue[0].dueDate, '2026-12-01');
   assert.equal(mgrRoundTrip.evidenceQueue[0].completedAt, '2026-12-01T16:30:00+05:30');
 
+  setActiveUser('employee.a@example.com');
   const empData = ctx.getEmployeeSidebarData('ALL');
   assert.ok(empData.cycles.length >= 1);
   empData.cycles.forEach((item) => {
@@ -807,4 +832,435 @@ test('Regression: REQUIRE_EVIDENCE_ON_OVERDUE policy (TRUE/FALSE), checkbox remo
   assert.equal(falseRes.status, 'COMPLETED');
   // Previously verified cycle remains EVIDENCE_VERIFIED
   assert.equal(ctx.readSheetObjects(tcSheet).find((c) => c.Cycle_ID === dailyCycle.Cycle_ID).Status, 'EVIDENCE_VERIFIED');
+});
+
+test('Regression: Role-based UI & fail-closed authorization (Employee, Manager, Dual-Role, Unauthorized, Anonymous)', () => {
+  const env = setupLiveWithTime('2026-12-01T12:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser } = env;
+  ctx.generateCyclesForAllTasks();
+
+  const tmSheet = ss.getSheetByName('Task_Master');
+  const tcSheet = ss.getSheetByName('Task_Cycles');
+
+  // 1. Authorized Employee (Employee B)
+  setActiveUser('employee.b@example.com');
+  const empRole = ctx.getUserRoleContext('employee.b@example.com', ss);
+  assert.equal(empRole.role, 'EMPLOYEE');
+  const empMenu = ctx.buildRoleMenuDescriptor('employee.b@example.com', ss);
+  assert.equal(empMenu.showEmployeeSidebar, true);
+  assert.equal(empMenu.showManagerSidebar, false);
+  assert.equal(empMenu.showAdminMenu, false);
+  assert.equal(empMenu.showDemoMenu, false);
+
+  // Employee Sidebar ignores client-supplied 'ALL' or 'Employee C' and returns only Employee B's tasks
+  const empSidebar = ctx.getEmployeeSidebarData('ALL');
+  assert.equal(empSidebar.role, 'EMPLOYEE');
+  assert.ok(empSidebar.cycles.length >= 1);
+  assert.ok(empSidebar.cycles.every((c) => c.assignedTo === 'Employee B'));
+
+  // 6 & 7. Employee cannot complete another employee's task or invoke manager/admin actions
+  const cycleC = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-003' && c.Is_Demo === 'TRUE');
+  assert.throws(() => ctx.submitTicketCompletion(cycleC.Cycle_ID, 'TKT-CROSS-1'), /Unauthorized/);
+  assert.throws(() => ctx.getManagerSidebarData(), /Unauthorized/);
+  assert.throws(() => ctx.acknowledgeOverdueCycle(cycleC.Cycle_ID, 'ack', 'act'), /Unauthorized/);
+  assert.throws(() => ctx.reviewEvidence(cycleC.Cycle_ID, 'APPROVE', 'ok'), /Unauthorized/);
+  assert.throws(() => ctx.syncEmployeeAssignments(), /Unauthorized/);
+  assert.throws(() => ctx.syncProofTypeChanges(), /Unauthorized/);
+  assert.throws(() => ctx.inspectAndRepairDeadlines(false), /Unauthorized/);
+
+  // Employee edit on Task_Master Task_Name (col 2) reverts
+  const tmNameCell = tmSheet.getRange(2, 2);
+  const origName = tmNameCell.getValue();
+  tmNameCell.setValue('Tampered Task');
+  ctx.handleSheetEdit({ range: tmNameCell, oldValue: origName }, ss);
+  assert.equal(tmNameCell.getValue(), origName);
+
+  // 3. Unauthorized account access
+  setActiveUser('stranger@example.com');
+  const strRole = ctx.getUserRoleContext('stranger@example.com', ss);
+  assert.equal(strRole.role, 'UNAUTHORIZED');
+  assert.equal(ctx.buildRoleMenuDescriptor('stranger@example.com', ss).showManagerSidebar, false);
+  assert.throws(() => ctx.getEmployeeSidebarData('ALL'), /Access denied/);
+  assert.throws(() => ctx.getManagerSidebarData(), /Unauthorized/);
+
+  // 4. Unavailable user identity (fail-closed, never treated as manager)
+  setActiveUser('system/anonymous');
+  const anonRole = ctx.getUserRoleContext('system/anonymous', ss);
+  assert.equal(anonRole.role, 'UNAUTHENTICATED');
+  assert.equal(anonRole.isManager, false);
+  const anonMenu = ctx.buildRoleMenuDescriptor('system/anonymous', ss);
+  assert.equal(anonMenu.showManagerSidebar, false);
+  assert.equal(anonMenu.showAdminMenu, false);
+  assert.equal(anonMenu.showDemoMenu, false);
+  assert.throws(() => ctx.getEmployeeSidebarData('ALL'), /User identity unavailable/);
+  assert.throws(() => ctx.getManagerSidebarData(), /User identity unavailable/);
+
+  // 2 & 5. Dual-role user (manager@allo.test also assigned TASK-005)
+  tmSheet.appendRow([
+    'TASK-005', 'Manager Ops Check', 'Manager User', 'manager@allo.test',
+    'WORKING_DAILY', '1', 'FIXED_SCHEDULE', 'SELF_CONFIRMATION', '', '17:00', true, '', '', ''
+  ]);
+  setActiveUser('manager@allo.test');
+  ctx.generateCyclesForAllTasks();
+  const dualRole = ctx.getUserRoleContext('manager@allo.test', ss);
+  assert.equal(dualRole.role, 'DUAL');
+  assert.equal(dualRole.isManager, true);
+  assert.equal(dualRole.isEmployee, true);
+  assert.equal(dualRole.isDualRole, true);
+  assert.equal(ctx.buildRoleMenuDescriptor('manager@allo.test', ss).showManagerSidebar, true);
+  assert.ok(ctx.getManagerSidebarData().overdueQueue !== undefined);
+
+  // Dual-role user CAN complete own TASK-005, CANNOT complete Employee B's TASK-002
+  const cycleMgr = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-005' && c.Is_Demo === 'TRUE');
+  const cycleB = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-002' && c.Is_Demo === 'TRUE');
+  assert.equal(ctx.submitDailySelfConfirmation(cycleMgr.Cycle_ID).status, 'COMPLETED');
+  assert.throws(() => ctx.submitTicketCompletion(cycleB.Cycle_ID, 'TKT-MGR-SPOOF'), /Unauthorized/);
+});
+
+test('Regression: migrateMissingConfig appends REQUIRE_EVIDENCE_ON_OVERDUE with TRUE/FALSE dropdown and preserves existing data', () => {
+  const env = setupLiveWithTime('2026-12-01T10:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser } = env;
+  ctx.setConfigValue(ss, 'EVIDENCE_FOLDER_ID', 'folder-custom-123');
+  ctx.setConfigValue(ss, 'MANAGER_EMAIL', 'manager@allo.test');
+
+  // Simulate an older live sheet where REQUIRE_EVIDENCE_ON_OVERDUE row was not present
+  const cfgSheet = ss.getSheetByName('Configuration');
+  const cfgValues = cfgSheet.getDataRange().getValues();
+  for (let r = cfgValues.length - 1; r >= 1; r--) {
+    if (String(cfgValues[r][0]) === 'REQUIRE_EVIDENCE_ON_OVERDUE') {
+      cfgSheet.deleteRow(r + 1);
+    }
+  }
+  assert.ok(!ctx.readSheetObjects(cfgSheet).some((c) => c.Config_Key === 'REQUIRE_EVIDENCE_ON_OVERDUE'));
+
+  // Unauthorized employee cannot run migration
+  setActiveUser('employee.b@example.com');
+  assert.throws(() => ctx.migrateMissingConfig(), /Unauthorized/);
+
+  // Authorized manager runs migration
+  setActiveUser('manager@allo.test');
+  const res = ctx.migrateMissingConfig();
+  assert.equal(res.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(res.addedKeys)), ['REQUIRE_EVIDENCE_ON_OVERDUE']);
+
+  const cfgAfter = ctx.loadConfig(ss);
+  assert.equal(cfgAfter.REQUIRE_EVIDENCE_ON_OVERDUE, 'TRUE');
+  assert.equal(cfgAfter.EVIDENCE_FOLDER_ID, 'folder-custom-123');
+  assert.equal(cfgAfter.MANAGER_EMAIL, 'manager@allo.test');
+
+  // Verify TRUE/FALSE dropdown validation applied
+  const rowsAfter = cfgSheet.getDataRange().getValues();
+  const reqRowIdx = rowsAfter.findIndex((r) => String(r[0]) === 'REQUIRE_EVIDENCE_ON_OVERDUE') + 1;
+  assert.ok(reqRowIdx >= 2);
+  const validation = cfgSheet.getRange(reqRowIdx, 2).getDataValidation();
+  assert.deepEqual(JSON.parse(JSON.stringify(validation.values)), ['TRUE', 'FALSE']);
+
+  // Idempotent second run adds 0 keys
+  const res2 = ctx.migrateMissingConfig();
+  assert.equal(res2.addedKeys.length, 0);
+});
+
+test('Regression: Overdue TICKET_ID policy (TRUE/FALSE), Ticket-only rejection, combined Ticket+Evidence sidebar submission, reject/approve, and no-downgrade', () => {
+  const env = setupLiveWithTime('2026-12-01T12:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser } = env;
+  ctx.generateCyclesForAllTasks();
+
+  const tcSheet = ss.getSheetByName('Task_Cycles');
+  const cycleB = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-002' && c.Is_Demo === 'TRUE');
+  const cycleC = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-003' && c.Is_Demo === 'TRUE');
+
+  // Pending TICKET_ID before 17:00 allows Ticket-ID-only completion
+  setActiveUser('employee.c@example.com');
+  const pendingC = ctx.submitTicketCompletion(cycleC.Cycle_ID, 'TKT-ONTIME-1');
+  assert.equal(pendingC.status, 'COMPLETED');
+
+  // Advance past 17:00 deadline (even before SLA monitor runs!) -> stale Ticket-ID-only submission for TASK-002 is REJECTED
+  ctx.setConfigValue(ss, 'DEMO_SIMULATED_NOW', '2026-12-01T17:10:00+05:30');
+  setActiveUser('employee.b@example.com');
+  assert.throws(
+    () => ctx.submitTicketCompletion(cycleB.Cycle_ID, 'TKT-STALE-ONLY'),
+    /requires BOTH a valid Ticket ID and screenshot evidence/
+  );
+
+  // Verify Original_Proof_Type preserved, Overdue_Evidence_Required='TRUE', Verification_Code generated, and dashboards/sidebar agree
+  const upgradedB = ctx.readSheetObjects(tcSheet).find((c) => c.Cycle_ID === cycleB.Cycle_ID);
+  assert.equal(upgradedB.Original_Proof_Type, 'TICKET_ID');
+  assert.equal(upgradedB.Proof_Type, 'TICKET_ID');
+  assert.equal(upgradedB.Overdue_Evidence_Required, 'TRUE');
+  assert.match(upgradedB.Verification_Code, /^AO-[A-Z0-9]{6}$/);
+
+  const empSidebarB = ctx.getEmployeeSidebarData('Employee B').cycles.find((c) => c.cycleId === cycleB.Cycle_ID);
+  assert.equal(empSidebarB.proofType, 'TICKET_ID_AND_EVIDENCE');
+  assert.equal(empSidebarB.verificationCode, upgradedB.Verification_Code);
+
+  // Repeated SLA monitor runs do not duplicate codes or upgrade events, and preserve manager ack/escalation
+  ctx.runSLAMonitor(ss);
+  ctx.runSLAMonitor(ss);
+  const upgradeLogs = ctx.readSheetObjects(ss.getSheetByName('Audit_Log')).filter(
+    (a) => a.Action === 'OVERDUE_EVIDENCE_REQUIRED_UPGRADE' && a.Target_ID === cycleB.Cycle_ID
+  );
+  assert.equal(upgradeLogs.length, 1);
+
+  // Switching TRUE -> FALSE does NOT silently downgrade already-upgraded cycleB
+  ctx.setConfigValue(ss, 'REQUIRE_EVIDENCE_ON_OVERDUE', 'FALSE');
+  assert.throws(
+    () => ctx.submitTicketCompletion(cycleB.Cycle_ID, 'TKT-BYPASS-ATTEMPT'),
+    /requires BOTH a valid Ticket ID and screenshot evidence/
+  );
+
+  // Invalid Ticket ID is rejected BEFORE evidence upload
+  assert.throws(() => ctx.submitEvidenceCompletion({
+    cycleId: cycleB.Cycle_ID,
+    ticketId: 'ab',
+    fileName: 'proof.png',
+    mimeType: 'image/png',
+    base64Data: Buffer.from('img').toString('base64')
+  }), /Invalid Ticket ID/);
+
+  // Combined Ticket ID + Screenshot Evidence submission succeeds -> EVIDENCE_SUBMITTED (not COMPLETED)
+  const sub1 = ctx.submitEvidenceCompletion({
+    cycleId: cycleB.Cycle_ID,
+    ticketId: 'TKT-OVERDUE-77',
+    fileName: 'portal_ev1.png',
+    mimeType: 'image/png',
+    base64Data: Buffer.from('img1').toString('base64')
+  });
+  assert.equal(sub1.status, 'EVIDENCE_SUBMITTED');
+
+  // Manager rejects -> EVIDENCE_REJECTED -> Employee resubmits -> Manager approves -> EVIDENCE_VERIFIED
+  setActiveUser('manager@allo.test');
+  const mgrSide = ctx.getManagerSidebarData();
+  assert.equal(mgrSide.evidenceQueue.find((e) => e.cycleId === cycleB.Cycle_ID).ticketId, 'TKT-OVERDUE-77');
+  assert.equal(ctx.reviewEvidence(cycleB.Cycle_ID, 'REJECT', 'Blur screenshot').status, 'EVIDENCE_REJECTED');
+
+  setActiveUser('employee.b@example.com');
+  const sub2 = ctx.submitEvidenceCompletion({
+    cycleId: cycleB.Cycle_ID,
+    ticketId: 'TKT-OVERDUE-77',
+    fileName: 'portal_ev2.png',
+    mimeType: 'image/png',
+    base64Data: Buffer.from('img2').toString('base64')
+  });
+  assert.equal(sub2.status, 'EVIDENCE_SUBMITTED');
+
+  setActiveUser('manager@allo.test');
+  const app = ctx.reviewEvidence(cycleB.Cycle_ID, 'APPROVE', 'Ticket and code verified');
+  assert.equal(app.status, 'EVIDENCE_VERIFIED');
+
+  // With REQUIRE_EVIDENCE_ON_OVERDUE=FALSE, a fresh overdue TICKET_ID cycle (not previously upgraded) CAN be completed with Ticket ID only
+  const task4 = ctx.readSheetObjects(ss.getSheetByName('Task_Master')).find((t) => t.Task_ID === 'TASK-004');
+  const freshOverdue = ctx.buildCycleObject(task4, '2026-11-25', ctx.loadConfig(ss), true);
+  freshOverdue.Cycle_ID = 'DEMO-TASK-004-FRESH-OVERDUE';
+  freshOverdue.Status = 'OVERDUE';
+  ctx.appendSheetObject(tcSheet, ctx.HEADERS.TASK_CYCLES, freshOverdue);
+  setActiveUser('employee.d@example.com');
+  const dRes = ctx.submitTicketCompletion(freshOverdue.Cycle_ID, 'TKT-FALSE-OK');
+  assert.equal(dRes.status, 'COMPLETED');
+  // Previously completed cycleC remains COMPLETED
+  assert.equal(ctx.readSheetObjects(tcSheet).find((c) => c.Cycle_ID === cycleC.Cycle_ID).Status, 'COMPLETED');
+});
+
+test('Regression: Task_Master Created_At/Updated_At lifecycle, timestamp protection, paste, and no-fabrication', () => {
+  const env = setupLiveWithTime('2026-12-01T10:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser } = env;
+  const tmSheet = ss.getSheetByName('Task_Master');
+  const tcSheet = ss.getSheetByName('Task_Cycles');
+
+  // 1. New valid task creation populates Created_At and Updated_At using real system time (not 2026-12-01 simulated time)
+  const newRow = tmSheet.getLastRow() + 1;
+  tmSheet.getRange(newRow, 1, 1, 12).setValues([[
+    'TASK-006', 'New Ops Check', 'Employee E', 'employee.e@example.com',
+    'INTERVAL_DAYS', '7', 'FIXED_SCHEDULE', 'TICKET_ID', '', '17:00', true, 'Initial note'
+  ]]);
+  ctx.handleSheetEdit({ range: tmSheet.getRange(newRow, 1, 1, 12) }, ss);
+
+  const createdVal = String(tmSheet.getRange(newRow, 13).getValue());
+  const updatedVal = String(tmSheet.getRange(newRow, 14).getValue());
+  assert.ok(createdVal.length > 0);
+  assert.equal(createdVal, updatedVal);
+
+  // 2. Manual modification of Created_At / Updated_At is blocked & reverted
+  tmSheet.getRange(newRow, 13).setValue('1999-01-01T00:00:00+05:30');
+  ctx.handleSheetEdit({ range: tmSheet.getRange(newRow, 13), oldValue: createdVal }, ss);
+  assert.equal(tmSheet.getRange(newRow, 13).getValue(), createdVal);
+
+  // 3. Unchanged edit and unauthorized edit do NOT change Updated_At
+  const notesCell = tmSheet.getRange(newRow, 12);
+  ctx.handleSheetEdit({ range: notesCell, oldValue: 'Initial note', value: 'Initial note' }, ss);
+  assert.equal(tmSheet.getRange(newRow, 14).getValue(), updatedVal);
+
+  setActiveUser('employee.b@example.com');
+  notesCell.setValue('Unauthorized note');
+  ctx.handleSheetEdit({ range: notesCell, oldValue: 'Initial note', value: 'Unauthorized note' }, ss);
+  assert.equal(notesCell.getValue(), 'Initial note');
+  assert.equal(tmSheet.getRange(newRow, 14).getValue(), updatedVal);
+
+  // 4. Existing historical task with missing Created_At (has prior cycles) does NOT fabricate Created_At
+  setActiveUser('manager@allo.test');
+  ctx.generateCyclesForAllTasks();
+  const task2 = ctx.readSheetObjects(tmSheet).find((t) => t.Task_ID === 'TASK-002');
+  tmSheet.getRange(task2._rowIndex, 13).setValue(''); // Clear Created_At on existing task with cycles
+  const emailCell = tmSheet.getRange(task2._rowIndex, 4);
+  const oldEmail = emailCell.getValue();
+  emailCell.setValue('employee.b.new@example.com');
+  ctx.handleSheetEdit({ range: emailCell, oldValue: oldEmail, value: 'employee.b.new@example.com' }, ss);
+  assert.equal(tmSheet.getRange(task2._rowIndex, 13).getValue(), ''); // Not fabricated!
+  assert.ok(String(tmSheet.getRange(task2._rowIndex, 14).getValue()).length > 0);
+});
+
+test('Regression: Recurrence configuration sync reconciles untouched future PENDING cycles and preserves completed/overdue/submitted', () => {
+  const env = setupLiveWithTime('2026-12-01T10:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser } = env;
+  const tmSheet = ss.getSheetByName('Task_Master');
+  const tcSheet = ss.getSheetByName('Task_Cycles');
+
+  // Create TASK-005 with Recurrence_Days = 152
+  const r5 = tmSheet.getLastRow() + 1;
+  tmSheet.getRange(r5, 1, 1, 14).setValues([[
+    'TASK-005', 'Long Interval Check', 'Employee E', 'employee.e@example.com',
+    'INTERVAL_DAYS', '152', 'FIXED_SCHEDULE', 'TICKET_ID', '', '17:00', true, '', '', ''
+  ]]);
+  ctx.generateCyclesForAllTasks();
+
+  // Complete initial 2026-12-01 cycle -> next cycle generated 152 days out (2027-05-02 -> Mon 2027-05-03)
+  const c5First = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-005' && c.Is_Demo === 'TRUE');
+  setActiveUser('employee.e@example.com');
+  ctx.submitTicketCompletion(c5First.Cycle_ID, 'TKT-5001');
+  setActiveUser('manager@allo.test');
+  const futureBefore = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-005' && c.Status === 'PENDING' && c.Is_Demo === 'TRUE');
+  assert.ok(futureBefore.Due_Date > '2027-01-01');
+
+  // Change Recurrence_Days back to 1 via Task_Master edit -> future PENDING cycle reconciles to 2026-12-02
+  const daysCell = tmSheet.getRange(r5, 6);
+  daysCell.setValue('1');
+  ctx.handleSheetEdit({ range: daysCell, oldValue: '152', value: '1' }, ss);
+
+  const c5Cycles = ctx.readSheetObjects(tcSheet).filter((c) => c.Task_ID === 'TASK-005' && c.Is_Demo === 'TRUE');
+  assert.equal(c5Cycles.length, 2); // No duplicates!
+  assert.equal(c5Cycles[0].Status, 'COMPLETED'); // Completed preserved!
+  assert.equal(c5Cycles[1].Status, 'PENDING');
+  assert.equal(c5Cycles[1].Due_Date, '2026-12-02');
+});
+
+test('Regression: COMPLETION_BASED recurrence initiates next cycle ONLY on manager approval (EVIDENCE_VERIFIED), not submission or rejection', () => {
+  const env = setupLiveWithTime('2026-12-01T10:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser } = env;
+  const tmSheet = ss.getSheetByName('Task_Master');
+  const tcSheet = ss.getSheetByName('Task_Cycles');
+
+  const r7 = tmSheet.getLastRow() + 1;
+  tmSheet.getRange(r7, 1, 1, 14).setValues([[
+    'TASK-007', 'Completion Based Evidence', 'Employee A', 'employee.a@example.com',
+    'INTERVAL_DAYS', '7', 'COMPLETION_BASED', 'EVIDENCE_REQUIRED', '', '17:00', true, '', '', ''
+  ]]);
+  ctx.generateCyclesForAllTasks();
+
+  const c1 = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-007' && c.Is_Demo === 'TRUE');
+  assert.equal(c1.Due_Date, '2026-12-01');
+
+  // Employee submits evidence 2 days late (2026-12-03) -> EVIDENCE_SUBMITTED must NOT create next cycle
+  ctx.setConfigValue(ss, 'DEMO_SIMULATED_NOW', '2026-12-03T12:00:00+05:30');
+  setActiveUser('employee.a@example.com');
+  ctx.submitEvidenceCompletion({
+    cycleId: c1.Cycle_ID,
+    fileName: 'cb_v1.png',
+    mimeType: 'image/png',
+    base64Data: Buffer.from('v1').toString('base64')
+  });
+  assert.equal(ctx.readSheetObjects(tcSheet).filter((c) => c.Task_ID === 'TASK-007' && c.Is_Demo === 'TRUE').length, 1);
+
+  // Manager rejects (2026-12-03) -> EVIDENCE_REJECTED must NOT create next cycle
+  setActiveUser('manager@allo.test');
+  ctx.reviewEvidence(c1.Cycle_ID, 'REJECT', 'Unclear code');
+  assert.equal(ctx.readSheetObjects(tcSheet).filter((c) => c.Task_ID === 'TASK-007' && c.Is_Demo === 'TRUE').length, 1);
+
+  // Employee resubmits and Manager approves on 2026-12-04 -> Completed_At = 2026-12-04 and next cycle = 2026-12-11 (2026-12-04 + 7 days)
+  ctx.setConfigValue(ss, 'DEMO_SIMULATED_NOW', '2026-12-04T14:00:00+05:30');
+  setActiveUser('employee.a@example.com');
+  ctx.submitEvidenceCompletion({
+    cycleId: c1.Cycle_ID,
+    fileName: 'cb_v2.png',
+    mimeType: 'image/png',
+    base64Data: Buffer.from('v2').toString('base64')
+  });
+  setActiveUser('manager@allo.test');
+  const app = ctx.reviewEvidence(c1.Cycle_ID, 'APPROVE', 'Approved');
+  assert.equal(app.status, 'EVIDENCE_VERIFIED');
+
+  const task7Cycles = ctx.readSheetObjects(tcSheet).filter((c) => c.Task_ID === 'TASK-007' && c.Is_Demo === 'TRUE');
+  assert.equal(task7Cycles.length, 2);
+  assert.equal(task7Cycles[0].Completed_At, '2026-12-04T14:00:00+05:30');
+  assert.equal(task7Cycles[1].Due_Date, '2026-12-11');
+});
+
+test('Regression: Initial_Due_Date validation, future anchor, non-actionable before due date, working days/holidays, FIXED vs COMPLETION_BASED, and safe updates', () => {
+  const env = setupLiveWithTime('2026-12-01T10:00:00+05:30', 'manager@allo.test');
+  const { ctx, ss, setActiveUser } = env;
+  const tmSheet = ss.getSheetByName('Task_Master');
+  const tcSheet = ss.getSheetByName('Task_Cycles');
+
+  // Verify col 15 has DATE validation
+  assert.equal(tmSheet.getRange(1, 15).getValue(), 'Initial_Due_Date');
+  assert.equal(tmSheet.getRange(2, 15).getDataValidation().type, 'DATE');
+
+  // Configure holiday 2026-12-07 (Mon)
+  ctx.setConfigValue(ss, 'HOLIDAYS', '2026-12-07');
+
+  // 1. Future Initial_Due_Date (2026-12-10) on FIXED_SCHEDULE 7-day task
+  const r8 = tmSheet.getLastRow() + 1;
+  tmSheet.getRange(r8, 1, 1, 15).setValues([[
+    'TASK-008', 'Future Fixed Task', 'Employee B', 'employee.b@example.com',
+    'INTERVAL_DAYS', '7', 'FIXED_SCHEDULE', 'TICKET_ID', '', '17:00', true, '', '', '', '2026-12-10'
+  ]]);
+  ctx.handleSheetEdit({ range: tmSheet.getRange(r8, 1, 1, 15) }, ss);
+  // Created_At is real system time, independent of 2026-12-10
+  assert.ok(String(tmSheet.getRange(r8, 13).getValue()).indexOf('2026-12-10') === -1);
+
+  // 2. Weekend + Holiday Initial_Due_Date (Sat 2026-12-05 -> skips Sun 06 & Holiday Mon 07 -> Tue 2026-12-08) on COMPLETION_BASED 7-day task
+  const r9 = tmSheet.getLastRow() + 1;
+  tmSheet.getRange(r9, 1, 1, 15).setValues([[
+    'TASK-009', 'Future Completion Based', 'Employee C', 'employee.c@example.com',
+    'INTERVAL_DAYS', '7', 'COMPLETION_BASED', 'TICKET_ID', '', '17:00', true, '', '', '',
+    new Date(Date.UTC(2026, 11, 5, 0, 0, 0))
+  ]]);
+
+  ctx.generateCyclesForAllTasks();
+  const c8 = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-008' && c.Is_Demo === 'TRUE');
+  const c9 = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-009' && c.Is_Demo === 'TRUE');
+  assert.equal(c8.Due_Date, '2026-12-10');
+  assert.equal(c9.Due_Date, '2026-12-08');
+
+  // Not actionable before initial due date (today is 2026-12-01)
+  setActiveUser('employee.b@example.com');
+  assert.ok(!ctx.getEmployeeSidebarData('Employee B').cycles.some((c) => c.cycleId === c8.Cycle_ID));
+  ctx.runSLAMonitor(ss);
+  assert.equal(ctx.readSheetObjects(tcSheet).find((c) => c.Cycle_ID === c8.Cycle_ID).Status, 'PENDING');
+
+  // Changing Initial_Due_Date on untouched future cycle reconciles safely without duplicates
+  setActiveUser('manager@allo.test');
+  const initCell8 = tmSheet.getRange(r8, 15);
+  initCell8.setValue('2026-12-11');
+  ctx.handleSheetEdit({ range: initCell8, oldValue: '2026-12-10', value: '2026-12-11' }, ss);
+  const c8List = ctx.readSheetObjects(tcSheet).filter((c) => c.Task_ID === 'TASK-008' && c.Is_Demo === 'TRUE');
+  assert.equal(c8List.length, 1);
+  assert.equal(c8List[0].Due_Date, '2026-12-11');
+
+  // Invalid Initial_Due_Date edit reverts
+  initCell8.setValue('not-a-date');
+  ctx.handleSheetEdit({ range: initCell8, oldValue: '2026-12-11', value: 'not-a-date' }, ss);
+  assert.equal(initCell8.getValue(), '2026-12-11');
+
+  // Advance to 2026-12-12 (late completion with REQUIRE_EVIDENCE_ON_OVERDUE=FALSE) and complete both:
+  // FIXED_SCHEDULE (due 2026-12-11 + 7 = 2026-12-18) vs COMPLETION_BASED (completed 2026-12-12 + 7 = 2026-12-19 Sat -> Mon 2026-12-21)
+  ctx.setConfigValue(ss, 'REQUIRE_EVIDENCE_ON_OVERDUE', 'FALSE');
+  ctx.setConfigValue(ss, 'DEMO_SIMULATED_NOW', '2026-12-12T10:00:00+05:30');
+  setActiveUser('employee.b@example.com');
+  ctx.submitTicketCompletion(c8List[0].Cycle_ID, 'TKT-INIT-8');
+  setActiveUser('employee.c@example.com');
+  ctx.submitTicketCompletion(c9.Cycle_ID, 'TKT-INIT-9');
+
+  const c8Next = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-008' && c.Status === 'PENDING' && c.Is_Demo === 'TRUE');
+  const c9Next = ctx.readSheetObjects(tcSheet).find((c) => c.Task_ID === 'TASK-009' && c.Status === 'PENDING' && c.Is_Demo === 'TRUE');
+  assert.equal(c8Next.Due_Date, '2026-12-18');
+  assert.equal(c9Next.Due_Date, '2026-12-21');
 });

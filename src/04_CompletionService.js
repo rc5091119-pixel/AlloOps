@@ -100,13 +100,36 @@ function submitTicketCompletionInternal_(cycleId, ticketId, actorOverride, ssOve
   var isDemo = String(cycle.Is_Demo).toUpperCase() === 'TRUE';
   assertEmployeeAuthorized_(ss, cycle, actor, config);
 
-  if (cycle.Proof_Type !== PROOF_TYPE.TICKET_ID) {
-    throw new Error('Cycle ' + cycleId + ' does not accept Ticket ID completion (Proof_Type: ' + cycle.Proof_Type + ').');
-  }
-
   if (!isCycleOpenForEmployee(cycle.Status)) {
     appendAuditLog(ss, actor, 'DUPLICATE_COMPLETION_BLOCKED', 'CYCLE', cycleId, { status: cycle.Status }, isDemo, config);
     throw new Error('Cycle ' + cycleId + ' is already ' + cycle.Status + '. Duplicate completion is blocked.');
+  }
+
+  var nowTkt = getNow(config);
+  var policyTkt = resolveEffectiveProofRequirement(cycle, config, nowTkt);
+  if (!policyTkt.requiresTicketId) {
+    throw new Error('Cycle ' + cycleId + ' does not accept Ticket ID completion (Proof_Type: ' + policyTkt.effectiveProofType + ').');
+  }
+  if (policyTkt.requiresEvidence) {
+    if (policyTkt.needsPersistUpgrade && typeof upgradeCycleToOverdueEvidenceIfNeeded_ === 'function') {
+      upgradeCycleToOverdueEvidenceIfNeeded_(ss, tcSheet, cycle, config, 'SYSTEM_POLICY', nowTkt, false);
+      if (typeof refreshEmployeeDashboard === 'function') refreshEmployeeDashboard(ss);
+      if (typeof refreshManagerDashboard === 'function') refreshManagerDashboard(ss);
+    }
+    var reqTktCode = cycle.Verification_Code || generateVerificationCode(cycle.Cycle_ID);
+    appendAuditLog(
+      ss,
+      actor,
+      'OVERDUE_TICKET_ONLY_REJECTED',
+      'CYCLE',
+      cycleId,
+      { effectiveProofType: policyTkt.effectiveProofType, verificationCode: reqTktCode },
+      isDemo,
+      config
+    );
+    throw new Error(
+      'Overdue portal task requires BOTH a valid Ticket ID and screenshot evidence with verification code ' + reqTktCode + '. Submit both in the Employee Action Sidebar.'
+    );
   }
 
   var cleanTicket = String(ticketId || '').trim();
@@ -250,9 +273,23 @@ function submitEvidenceCompletionInternal_(payload, actorOverride, ssOverride) {
 
   var nowEv = getNow(config);
   var policyEv = resolveEffectiveProofRequirement(cycle, config, nowEv);
-  if (policyEv.effectiveProofType !== PROOF_TYPE.EVIDENCE_REQUIRED) {
+  if (!policyEv.requiresEvidence) {
     throw new Error('Cycle ' + cycleId + ' does not use evidence upload (Proof_Type: ' + policyEv.effectiveProofType + ').');
   }
+
+  var validatedTicketId = '';
+  if (policyEv.requiresTicketId) {
+    var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
+    var task = findTaskById_(tmSheet, cycle.Task_ID);
+    var regexStr = (task && task.Ticket_Regex) ? String(task.Ticket_Regex).trim() : (config.DEFAULT_TICKET_REGEX || '^[A-Z0-9-]{4,32}$');
+    var re = new RegExp(regexStr);
+    validatedTicketId = String((payload && payload.ticketId) || cycle.Ticket_ID || '').trim();
+    if (!validatedTicketId || !re.test(validatedTicketId)) {
+      appendAuditLog(ss, actor, 'INVALID_TICKET_REJECTED', 'CYCLE', cycleId, { ticketId: validatedTicketId, pattern: regexStr }, isDemo, config);
+      throw new Error('Invalid Ticket ID "' + validatedTicketId + '". Must match pattern: ' + regexStr);
+    }
+  }
+
   if (policyEv.needsPersistUpgrade && typeof upgradeCycleToOverdueEvidenceIfNeeded_ === 'function') {
     upgradeCycleToOverdueEvidenceIfNeeded_(ss, tcSheet, cycle, config, 'SYSTEM_POLICY', nowEv, true);
   }
@@ -355,10 +392,13 @@ function submitEvidenceCompletionInternal_(payload, actorOverride, ssOverride) {
   }
 
   var nowStr = formatTimestampIST(getNow(config));
+  if (validatedTicketId) {
+    cycle.Ticket_ID = validatedTicketId;
+  }
   cycle.Evidence_File_ID = fileId;
   cycle.Evidence_URL = fileUrl;
   cycle.Evidence_Review_Status = EVIDENCE_REVIEW_STATUS.PENDING_REVIEW;
-  cycle.Completion_Method = 'EVIDENCE_UPLOAD';
+  cycle.Completion_Method = policyEv.requiresTicketId ? 'TICKET_AND_EVIDENCE' : 'EVIDENCE_UPLOAD';
   cycle.Status = CYCLE_STATUS.EVIDENCE_SUBMITTED;
   cycle.Completed_At = nowStr;
   cycle.Completed_By = actor;
@@ -372,7 +412,14 @@ function submitEvidenceCompletionInternal_(payload, actorOverride, ssOverride) {
     'EVIDENCE_SUBMITTED',
     'CYCLE',
     cycleId,
-    { fileId: fileId, verificationCode: cycle.Verification_Code, fileName: storedName, sharingWarning: sharingWarning || undefined },
+    {
+      fileId: fileId,
+      verificationCode: cycle.Verification_Code,
+      fileName: storedName,
+      ticketId: validatedTicketId || undefined,
+      completionMethod: cycle.Completion_Method,
+      sharingWarning: sharingWarning || undefined
+    },
     isDemo,
     config
   );
@@ -422,6 +469,7 @@ function reviewEvidenceInternal_(cycleId, decision, notes, actorOverride, ssOver
   if (cleanDecision === 'APPROVE' || cleanDecision === 'APPROVED') {
     cycle.Evidence_Review_Status = EVIDENCE_REVIEW_STATUS.APPROVED;
     cycle.Status = CYCLE_STATUS.EVIDENCE_VERIFIED;
+    cycle.Completed_At = nowStr;
   } else if (cleanDecision === 'REJECT' || cleanDecision === 'REJECTED') {
     if (!cleanNotes) {
       throw new Error('Rejection notes are required when rejecting evidence.');
@@ -438,6 +486,10 @@ function reviewEvidenceInternal_(cycleId, decision, notes, actorOverride, ssOver
   cycle.Updated_At = nowStr;
 
   writeSheetRowByIndex(tcSheet, HEADERS.TASK_CYCLES, cycle._rowIndex, cycle);
+
+  if (cycle.Status === CYCLE_STATUS.EVIDENCE_VERIFIED) {
+    ensureNextCycleForTask_(ss, cycle.Task_ID, cycle, config);
+  }
 
   appendAuditLog(
     ss,

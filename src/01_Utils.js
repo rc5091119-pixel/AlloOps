@@ -532,23 +532,44 @@ function classifyCycleForDashboard(cycle, todayStr) {
 
 /**
  * Centralized Overdue Evidence Verification Policy resolver.
- * Determines effective proof requirement and whether an overdue SELF_CONFIRMATION
- * cycle must be upgraded to EVIDENCE_REQUIRED.
+ * Covers ALL overdue task types (SELF_CONFIRMATION, TICKET_ID, EVIDENCE_REQUIRED).
+ * Never downgrades already-upgraded cycles or alters completed/submitted cycles.
  */
 function resolveEffectiveProofRequirement(cycle, config, nowDate) {
   var storedProof = String((cycle && cycle.Proof_Type) || '').trim().toUpperCase();
   var originalProof = String((cycle && (cycle.Original_Proof_Type || cycle.Proof_Type)) || '').trim().toUpperCase();
+  var alreadyUpgraded = String((cycle && cycle.Overdue_Evidence_Required) || '').toUpperCase() === 'TRUE';
   var requireOnOverdue = String(
     (config && config.REQUIRE_EVIDENCE_ON_OVERDUE !== undefined && config.REQUIRE_EVIDENCE_ON_OVERDUE !== '')
       ? config.REQUIRE_EVIDENCE_ON_OVERDUE
       : 'TRUE'
   ).toUpperCase() === 'TRUE';
 
-  if (storedProof === PROOF_TYPE.TICKET_ID) {
+  var status = String((cycle && cycle.Status) || '').trim();
+  var isTerminalOrSubmitted = (
+    status === CYCLE_STATUS.COMPLETED ||
+    status === CYCLE_STATUS.EVIDENCE_VERIFIED ||
+    status === CYCLE_STATUS.EVIDENCE_SUBMITTED
+  );
+
+  // Already-upgraded cycles never downgrade even if policy is switched to FALSE
+  if (alreadyUpgraded) {
+    if (originalProof === PROOF_TYPE.TICKET_ID || storedProof === PROOF_TYPE.TICKET_ID) {
+      return {
+        originalProofType: originalProof || PROOF_TYPE.TICKET_ID,
+        effectiveProofType: PROOF_TYPE.TICKET_ID_AND_EVIDENCE,
+        requiresTicketId: true,
+        requiresEvidence: true,
+        isOverdueEvidenceUpgrade: true,
+        needsPersistUpgrade: false
+      };
+    }
     return {
-      originalProofType: originalProof || PROOF_TYPE.TICKET_ID,
-      effectiveProofType: PROOF_TYPE.TICKET_ID,
-      isOverdueEvidenceUpgrade: false,
+      originalProofType: originalProof || PROOF_TYPE.SELF_CONFIRMATION,
+      effectiveProofType: PROOF_TYPE.EVIDENCE_REQUIRED,
+      requiresTicketId: false,
+      requiresEvidence: true,
+      isOverdueEvidenceUpgrade: true,
       needsPersistUpgrade: false
     };
   }
@@ -557,21 +578,19 @@ function resolveEffectiveProofRequirement(cycle, config, nowDate) {
     return {
       originalProofType: originalProof || PROOF_TYPE.EVIDENCE_REQUIRED,
       effectiveProofType: PROOF_TYPE.EVIDENCE_REQUIRED,
+      requiresTicketId: false,
+      requiresEvidence: true,
       isOverdueEvidenceUpgrade: originalProof === PROOF_TYPE.SELF_CONFIRMATION,
       needsPersistUpgrade: false
     };
   }
 
-  // storedProof === SELF_CONFIRMATION
-  var status = String((cycle && cycle.Status) || '').trim();
-  if (
-    status === CYCLE_STATUS.COMPLETED ||
-    status === CYCLE_STATUS.EVIDENCE_VERIFIED ||
-    status === CYCLE_STATUS.EVIDENCE_SUBMITTED
-  ) {
+  if (isTerminalOrSubmitted) {
     return {
-      originalProofType: originalProof || PROOF_TYPE.SELF_CONFIRMATION,
-      effectiveProofType: PROOF_TYPE.SELF_CONFIRMATION,
+      originalProofType: originalProof || storedProof,
+      effectiveProofType: storedProof,
+      requiresTicketId: storedProof === PROOF_TYPE.TICKET_ID,
+      requiresEvidence: false,
       isOverdueEvidenceUpgrade: false,
       needsPersistUpgrade: false
     };
@@ -583,19 +602,102 @@ function resolveEffectiveProofRequirement(cycle, config, nowDate) {
   var isPastDeadline = !!(dueDt && !isNaN(dueDt.getTime()) && now.getTime() > dueDt.getTime());
 
   if (requireOnOverdue && (isMarkedOverdue || isPastDeadline)) {
-    return {
-      originalProofType: originalProof || PROOF_TYPE.SELF_CONFIRMATION,
-      effectiveProofType: PROOF_TYPE.EVIDENCE_REQUIRED,
-      isOverdueEvidenceUpgrade: true,
-      needsPersistUpgrade: true
-    };
+    if (storedProof === PROOF_TYPE.TICKET_ID) {
+      return {
+        originalProofType: originalProof || PROOF_TYPE.TICKET_ID,
+        effectiveProofType: PROOF_TYPE.TICKET_ID_AND_EVIDENCE,
+        requiresTicketId: true,
+        requiresEvidence: true,
+        isOverdueEvidenceUpgrade: true,
+        needsPersistUpgrade: true
+      };
+    }
+    if (storedProof === PROOF_TYPE.SELF_CONFIRMATION) {
+      return {
+        originalProofType: originalProof || PROOF_TYPE.SELF_CONFIRMATION,
+        effectiveProofType: PROOF_TYPE.EVIDENCE_REQUIRED,
+        requiresTicketId: false,
+        requiresEvidence: true,
+        isOverdueEvidenceUpgrade: true,
+        needsPersistUpgrade: true
+      };
+    }
   }
 
   return {
-    originalProofType: originalProof || PROOF_TYPE.SELF_CONFIRMATION,
-    effectiveProofType: PROOF_TYPE.SELF_CONFIRMATION,
+    originalProofType: originalProof || storedProof,
+    effectiveProofType: storedProof,
+    requiresTicketId: storedProof === PROOF_TYPE.TICKET_ID,
+    requiresEvidence: false,
     isOverdueEvidenceUpgrade: false,
     needsPersistUpgrade: false
+  };
+}
+
+/**
+ * Resolves the authenticated user's role context (fail-closed for unknown/anonymous users).
+ * Returns { isAuthenticated, email, isManager, isEmployee, isDualRole, role, assignedEmployeeNames }.
+ */
+function getUserRoleContext(actorEmail, ssOverride) {
+  var email = actorEmail !== undefined ? actorEmail : getCurrentActorEmail();
+  var cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail || cleanEmail === 'system/anonymous') {
+    return {
+      isAuthenticated: false,
+      email: '',
+      isManager: false,
+      isEmployee: false,
+      isDualRole: false,
+      role: 'UNAUTHENTICATED',
+      assignedEmployeeNames: []
+    };
+  }
+
+  var ss = getSpreadsheet(ssOverride);
+  var config = loadConfig(ss);
+  var managerEmails = [];
+  if (config.MANAGER_EMAIL && isValidEmail(config.MANAGER_EMAIL)) {
+    managerEmails.push(String(config.MANAGER_EMAIL).trim().toLowerCase());
+  }
+  parseEmailList(config.LEADERSHIP_EMAILS).forEach(function (e) {
+    var lower = e.toLowerCase();
+    if (managerEmails.indexOf(lower) === -1) managerEmails.push(lower);
+  });
+
+  var isManager = managerEmails.indexOf(cleanEmail) !== -1;
+
+  var assignedEmployeeNames = [];
+  var seenNames = {};
+  var tmSheet = ss.getSheetByName(SHEETS.TASK_MASTER);
+  if (tmSheet) {
+    var tasks = readSheetObjects(tmSheet);
+    tasks.forEach(function (t) {
+      var empEmail = String(t.Employee_Email || '').trim().toLowerCase();
+      if (empEmail && empEmail === cleanEmail) {
+        var empName = String(t.Assigned_To || '').trim();
+        if (empName && !seenNames[empName]) {
+          seenNames[empName] = true;
+          assignedEmployeeNames.push(empName);
+        }
+      }
+    });
+  }
+
+  var isEmployee = assignedEmployeeNames.length > 0;
+  var isDualRole = isManager && isEmployee;
+  var role = 'UNAUTHORIZED';
+  if (isDualRole) role = 'DUAL';
+  else if (isManager) role = 'MANAGER';
+  else if (isEmployee) role = 'EMPLOYEE';
+
+  return {
+    isAuthenticated: true,
+    email: cleanEmail,
+    isManager: isManager,
+    isEmployee: isEmployee,
+    isDualRole: isDualRole,
+    role: role,
+    assignedEmployeeNames: assignedEmployeeNames
   };
 }
 
@@ -634,6 +736,7 @@ if (typeof module !== 'undefined') {
     isValidEmail: isValidEmail,
     parseEmailList: parseEmailList,
     classifyCycleForDashboard: classifyCycleForDashboard,
-    resolveEffectiveProofRequirement: resolveEffectiveProofRequirement
+    resolveEffectiveProofRequirement: resolveEffectiveProofRequirement,
+    getUserRoleContext: getUserRoleContext
   };
 }
